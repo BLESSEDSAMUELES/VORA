@@ -82,7 +82,9 @@ class FrameReader:
     # Public API
     # ------------------------------------------------------------------
 
-    def read(self, video_path: str | Path) -> Generator[FrameData, None, None]:
+    def read(
+        self, video_path: str | Path, start_frame_id: int = 1,
+    ) -> Generator[FrameData, None, None]:
         """
         Primary generator — yields one FrameData per second of video.
 
@@ -121,7 +123,7 @@ class FrameReader:
 
         self._frames_dir.mkdir(parents=True, exist_ok=True)
 
-        frame_id      = 0
+        frame_id      = start_frame_id - 1
         source_frame_index = 0
 
         try:

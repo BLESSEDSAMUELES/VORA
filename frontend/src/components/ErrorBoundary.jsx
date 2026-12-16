@@ -1,33 +1,30 @@
-import React from 'react';
+import React from 'react'
 
 export class ErrorBoundary extends React.Component {
   constructor(props) {
-    super(props);
-    this.state = { hasError: false, error: null, errorInfo: null };
+    super(props)
+    this.state = { error: null }
   }
 
   static getDerivedStateFromError(error) {
-    return { hasError: true, error };
+    return { error }
   }
 
-  componentDidCatch(error, errorInfo) {
-    console.error("ErrorBoundary caught an error:", error, errorInfo);
-    this.setState({ errorInfo });
+  componentDidCatch(error, info) {
+    console.error('VORA UI error:', error, info?.componentStack)
   }
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <div style={{ padding: '2rem', color: '#f43f5e', background: '#050810', height: '100vh', fontFamily: 'monospace' }}>
-          <h2>Something went wrong in the React App.</h2>
-          <details style={{ whiteSpace: 'pre-wrap', marginTop: '1rem', background: 'rgba(255,255,255,0.05)', padding: '1rem' }}>
-            {this.state.error && this.state.error.toString()}
-            <br />
-            {this.state.errorInfo && this.state.errorInfo.componentStack}
-          </details>
+    if (!this.state.error) return this.props.children
+    return (
+      <div className="grid min-h-full place-items-center p-6">
+        <div className="panel max-w-lg p-6">
+          <h1 className="text-lg font-semibold">The page hit an error</h1>
+          <p className="mt-2 text-sm text-slate">Your data on the server is safe. Reload the page to continue.</p>
+          <pre className="mt-4 max-h-40 overflow-auto rounded-md bg-fog p-3 text-xs whitespace-pre-wrap">{String(this.state.error)}</pre>
+          <button className="btn btn-primary mt-5" onClick={() => window.location.reload()}>Reload</button>
         </div>
-      );
-    }
-    return this.props.children;
+      </div>
+    )
   }
 }

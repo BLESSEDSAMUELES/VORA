@@ -232,13 +232,14 @@ The Query Engine (`world_model/query_engine.py`) translates unstructured natural
 
 ## 💻 User Interfaces & Visualizations
 
-### 1. Modern React + Vite Web Console (`frontend/`)
-A responsive dark-mode cockpit built with React 18 and Vite:
-- **Live Video & Frame Playback**: Synchronized frame scrubbing with dynamic bounding box overlays.
-- **Live World Model Cards**: Real-time object cards displaying confidence meters, status badges, and spatial tags.
-- **Knowledge Graph Visualizer**: Interactive network representation of objects and spatial edges.
-- **State Timeline & Diff Log**: Visual timeline highlighting appearance, movement, and eviction events.
-- **Interactive Query Console**: Real-time query input with instant natural language synthesis.
+### 1. Web app (`frontend/`)
+A React + Vite app, served by the API server in production:
+- **Upload a video** (drag and drop, or pick one already on the server) and watch it being analysed frame by frame, with progress and a Stop button.
+- **Live camera**: analyse your webcam in real time (1, 2 or 4 frames a second). Boxes are drawn on the live picture, and every frame feeds the same world model.
+- **Frame player**: step or play through analysed frames with detection boxes; the scrubber marks frames where something appeared, moved or left.
+- **Objects**: what is in view now and what left, with confidence, position, relations to other objects and each object's history. Selecting one highlights it on the frame.
+- **Ask**: natural-language questions about the scene ("Where is the laptop?", "What disappeared?").
+- **Clear** the world model to start over, and **export** the object map or confidence chart.
 
 ### 2. Streamlit Analytics Studio (`dashboard/dashboard.py`)
 - Real-time NetworkX relationship graph rendering.
@@ -317,44 +318,43 @@ Vision World Model/
 
 ### 1. Prerequisites
 - **Python**: `3.11` or higher
-- **Node.js**: `18+` (for React web console)
-- **Ollama**: [Download & install Ollama](https://ollama.com/)
+- **Node.js**: `18+` (to build the web app)
+- **Ollama**: optional. VORA runs on YOLO only by default; see below to turn on the vision-language models.
 
-### 2. Clone & Setup Python Environment
+### 2. Set up Python
 ```bash
-# Clone the repository
-git clone https://github.com/your-username/vision-world-model.git
-cd "Vision World Model"
-
-# Create and activate virtual environment
 python -m venv venv
-# On Windows:
+# Windows:
 .\venv\Scripts\activate
-# On Linux/macOS:
+# Linux/macOS:
 source venv/bin/activate
 
-# Install Python dependencies
 pip install -r requirements.txt
 ```
 
-### 3. Pull Vision & Reasoning Models via Ollama
-Ensure the Ollama service is running, then pull the required models:
-```bash
-# Fast lightweight vision model (default VLM)
-ollama pull moondream
-
-# Optional: Higher-capacity 7B Vision Model
-ollama pull llava
-
-# Natural language query intent classification & reasoning
-ollama pull gemma2:2b
-```
-
-### 4. Setup React Frontend
+### 3. Build the web app
 ```bash
 cd frontend
 npm install
+npm run build
 cd ..
+```
+
+### 4. Run it
+```bash
+python app.py --api
+```
+Open **http://localhost:8000**. One process serves the web app, the API (`/api/...`) and the API docs (`/docs`).
+YOLOv8 weights (`yolov8n.pt`) download on first start.
+
+To use it from other devices on your network, set `VWM_API_HOST=0.0.0.0`. Browsers only allow camera access
+on `https://` or `localhost`, so for live camera from another device put VORA behind an HTTPS reverse proxy.
+
+### Optional: vision-language models via Ollama
+Set `VWM_USE_VLM=true` in `.env`, make sure Ollama is running, then pull the models:
+```bash
+ollama pull moondream     # scene / room descriptions
+ollama pull gemma2:2b     # fallback for questions the built-in patterns don't cover
 ```
 
 ---
@@ -388,18 +388,18 @@ python app.py --query "Find all electronic devices"
 python app.py --query "What happened to the water bottle?"
 ```
 
-### 3. Start the FastAPI REST & SSE Backend
+### 3. Run the web app and API
 ```bash
 python app.py --api
-# Swagger Docs available at: http://localhost:8000/docs
+# Web app: http://localhost:8000   API docs: http://localhost:8000/docs
 ```
 
-### 4. Launch the Modern React Web Console
-In a separate terminal:
+### 4. Develop the web app (hot reload)
+Keep the API running, then in a separate terminal:
 ```bash
 cd frontend
 npm run dev
-# Web App available at: http://localhost:5173
+# http://localhost:5173 (proxies /api to port 8000)
 ```
 
 ### 5. Launch the Streamlit Analytics Studio
@@ -431,6 +431,14 @@ pytest tests/ -v
 | `GET` | `/api/frames/{id}/image` | Serve raw JPEG image for a given frame ID |
 | `GET` | `/api/stream/events` | Server-Sent Events (SSE) stream broadcasting real-time updates |
 | `GET` | `/api/system/health` | System health check and model availability |
+| `GET` | `/api/system/status` | What the server is doing: `idle`, a `video` job (with progress) or a `live` session |
+| `POST`| `/api/system/reset` | Clear the world model and saved frames |
+| `POST`| `/api/video/upload` | Upload a video (multipart `file`, `?reset_db=true`) and analyse it in the background |
+| `POST`| `/api/video/process-existing` | Analyse a video already in the videos folder (`?filename=`) |
+| `POST`| `/api/video/cancel` | Stop the running video job |
+| `POST`| `/api/live/start` | Start a live camera session (`{"reset_db": false}`), returns `session_id` |
+| `POST`| `/api/live/{session_id}/frame` | Analyse one JPEG frame (raw body); returns detections with normalised boxes |
+| `POST`| `/api/live/{session_id}/stop` | End the live session |
 | `GET` | `/api/system/stats` | Pipeline processing metrics and object counts |
 
 ---
@@ -441,6 +449,7 @@ Configuration can be set via environment variables or a `.env` file:
 
 | Variable Name | Default | Description |
 | :--- | :--- | :--- |
+| `VWM_USE_VLM` | `false` | Use Ollama vision/language models. `false` = YOLO only, no Ollama needed |
 | `VWM_VISION_MODEL` | `moondream` | Primary Ollama Vision LLM (`moondream`, `llava`) |
 | `VWM_LLM_MODEL` | `gemma2:2b` | Query intent classification model |
 | `VWM_OLLAMA_HOST` | `http://localhost:11434` | Ollama service endpoint |
@@ -453,7 +462,10 @@ Configuration can be set via environment variables or a `.env` file:
 | `VWM_BELIEF_DECAY_RATE` | `0.20` | Confidence decay per unseen frame |
 | `VWM_MIN_CONFIDENCE_FOR_UNCERTAIN` | `0.70` | Confidence threshold below which object is uncertain |
 | `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Confidence threshold below which object is evicted |
-| `VWM_API_PORT` | `8000` | FastAPI server port |
+| `VWM_API_HOST` | `127.0.0.1` | Address to listen on (`0.0.0.0` for your network) |
+| `VWM_API_PORT` | `8000` | Server port |
+| `VWM_CORS_ORIGINS` | `*` | Allowed origins, comma separated (only needed if the UI is hosted elsewhere) |
+| `VWM_MAX_UPLOAD_MB` | `1024` | Largest video upload accepted |
 
 ---
 

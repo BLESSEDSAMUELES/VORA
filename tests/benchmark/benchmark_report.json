@@ -1,0 +1,115 @@
+{
+  "timestamp": "2026-10-02 15:14:46",
+  "tracking": {
+    "total_gt_boxes": 28,
+    "total_matches": 28,
+    "id_switches": 5,
+    "false_negatives": 0,
+    "false_positives": 0,
+    "mota": 0.8214,
+    "idf1": 1.0
+  },
+  "reid": {
+    "gallery_size": 20,
+    "correct_top1": 20,
+    "reid_top1_recall": 1.0
+  },
+  "vqa": {
+    "total_vqa_questions": 10,
+    "intent_accuracy": 1.0,
+    "answer_accuracy": 0.8,
+    "test_cases": [
+      {
+        "question": "Where is the laptop?",
+        "expected_intent": "LOCATE_OBJECT",
+        "classified_intent": "LOCATE_OBJECT",
+        "intent_match": true,
+        "expected_keyword": "laptop",
+        "answer": "The laptop is located on a desk.  This is consistent with its first appearance at frame 1, which was on the desk.",
+        "accurate": true
+      },
+      {
+        "question": "How many people are visible?",
+        "expected_intent": "COUNT_CLASS",
+        "classified_intent": "COUNT_CLASS",
+        "intent_match": true,
+        "expected_keyword": "1",
+        "answer": "1 Person in frame 1",
+        "accurate": true
+      },
+      {
+        "question": "What changed since frame 0?",
+        "expected_intent": "TEMPORAL_DIFF",
+        "classified_intent": "TEMPORAL_DIFF",
+        "intent_match": true,
+        "expected_keyword": "change",
+        "answer": "A new object was created at frame 1.  Another object was moved to a new location at frame 2.  There were no changes to objects that existed at frame 0.",
+        "accurate": true
+      },
+      {
+        "question": "Show the current world model",
+        "expected_intent": "WORLD_DUMP",
+        "classified_intent": "WORLD_DUMP",
+        "intent_match": true,
+        "expected_keyword": "Office",
+        "answer": "Room: Office | Present objects (3): Chair, Laptop, Person | Previously seen but gone (1): Bottle.",
+        "accurate": true
+      },
+      {
+        "question": "Which objects disappeared?",
+        "expected_intent": "STATUS_FILTER",
+        "classified_intent": "STATUS_FILTER",
+        "intent_match": true,
+        "expected_keyword": "Bottle",
+        "answer": "1 object(s) are no longer visible: Bottle.",
+        "accurate": true
+      },
+      {
+        "question": "Show history of the laptop",
+        "expected_intent": "OBJECT_HISTORY",
+        "classified_intent": "OBJECT_HISTORY",
+        "intent_match": true,
+        "expected_keyword": "laptop",
+        "answer": "Please provide the question you would like answered.",
+        "accurate": false
+      },
+      {
+        "question": "List objects in office",
+        "expected_intent": "ROOM_FILTER",
+        "classified_intent": "ROOM_FILTER",
+        "intent_match": true,
+        "expected_keyword": "Person",
+        "answer": "No exact match found. Currently tracked objects: Person, Laptop, Chair.",
+        "accurate": true
+      },
+      {
+        "question": "Find all electronic devices",
+        "expected_intent": "CLASS_FILTER",
+        "classified_intent": "CLASS_FILTER",
+        "intent_match": true,
+        "expected_keyword": "Laptop",
+        "answer": "1 item detected: Laptop (on desk).",
+        "accurate": true
+      },
+      {
+        "question": "What is on the desk?",
+        "expected_intent": "LOCATION_FILTER",
+        "classified_intent": "LOCATION_FILTER",
+        "intent_match": true,
+        "expected_keyword": "desk",
+        "answer": "There are no objects detected in the scene.",
+        "accurate": false
+      },
+      {
+        "question": "Why did the laptop move?",
+        "expected_intent": "CAUSAL_EXPLANATION",
+        "classified_intent": "CAUSAL_EXPLANATION",
+        "intent_match": true,
+        "expected_keyword": "Person picked up",
+        "answer": "At frame 2 (t=1.0s), Person picked up the Laptop from desk.",
+        "accurate": true
+      }
+    ]
+  },
+  "overall_score": 86.9
+}

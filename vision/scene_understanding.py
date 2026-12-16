@@ -20,6 +20,8 @@ from typing import Dict, List, Optional, Tuple
 from models.object import BoundingBox, DetectedObject
 from models.observation import EnrichedScene, SceneFrame
 from models.relationship import DetectedRelationship
+from vision.action_detector import ActionDetector
+from vision.spatial_3d import Spatial3DReasoningEngine
 
 logger = logging.getLogger(__name__)
 
@@ -57,14 +59,15 @@ class SceneUnderstanding:
 
     Takes a SceneFrame from the parser and:
     1. Infers room type from object inventory
-    2. Derives spatial relationships from bounding boxes
+    2. Derives spatial relationships from 2D and 3D bounding geometry
     3. Adds scene-level context (object categories, density, etc.)
 
     Returns an EnrichedScene — the final typed input to the reconciler.
     """
 
     def __init__(self) -> None:
-        pass  # stateless — no config needed
+        self._spatial_3d = Spatial3DReasoningEngine()
+        self._action_detector = ActionDetector()
 
     def enrich(self, scene: SceneFrame) -> EnrichedScene:
         """
@@ -74,23 +77,27 @@ class SceneUnderstanding:
             scene: Raw output from SceneParser
 
         Returns:
-            EnrichedScene with derived relationships and room type
+            EnrichedScene with derived relationships, room type, and detected actions
         """
         derived_rels   = self._derive_spatial_relationships(scene.objects)
         inferred_room  = self._infer_room_type(scene)
         scene_context  = self._build_scene_context(scene)
+        actions        = self._action_detector.detect_actions(
+            scene.objects, scene.frame_id, scene.timestamp_s
+        )
 
         enriched = EnrichedScene(
             scene=scene,
             derived_relationships=derived_rels,
             inferred_room_type=inferred_room,
             scene_context=scene_context,
+            actions=actions,
         )
 
         logger.debug(
-            "Frame %d enriched: room=%s, +%d derived_rels, context=%s",
+            "Frame %d enriched: room=%s, +%d derived_rels, +%d actions, context=%s",
             scene.frame_id, inferred_room,
-            len(derived_rels), list(scene_context.keys()),
+            len(derived_rels), len(actions), list(scene_context.keys()),
         )
         return enriched
 
@@ -129,7 +136,7 @@ class SceneUnderstanding:
         return best_room
 
     # ------------------------------------------------------------------
-    # 2. Spatial Relationship Derivation
+    # 2. Spatial Relationship Derivation (2D & 3D)
     # ------------------------------------------------------------------
 
     def _derive_spatial_relationships(
@@ -138,9 +145,15 @@ class SceneUnderstanding:
         """
         Derive spatial relationships from bounding box geometry.
 
-        Only runs for objects that HAVE bounding boxes.
-        Avoids duplicating relationships that the VLM already reported.
+        When 3D depth Z is available, uses Spatial3DReasoningEngine for metric 3D topology.
+        Otherwise falls back to 2D geometric heuristics.
         """
+        has_depth = any(obj.depth_z is not None or (obj.bbox and obj.bbox.depth_z is not None) for obj in objects)
+        if has_depth:
+            rels_3d = self._spatial_3d.derive_3d_relationships(objects)
+            if rels_3d:
+                return rels_3d
+
         derived: List[DetectedRelationship] = []
         bbox_objects = [obj for obj in objects if obj.bbox is not None]
 

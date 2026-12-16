@@ -27,6 +27,7 @@ import time
 from typing import List, Optional
 
 from config import AppConfig, get_config
+from models.action import Action
 from models.belief import BeliefUpdate
 from models.observation import EnrichedScene
 from models.object import ObjectStatus
@@ -63,6 +64,7 @@ class WorldModelUpdater:
         delta: ReconciliationDelta,
         belief_updates: List[BeliefUpdate],
         processing_time_ms: float = 0.0,
+        actions: Optional[List[Action]] = None,
     ) -> None:
         """
         Apply a full reconciliation delta to the world model.
@@ -72,6 +74,7 @@ class WorldModelUpdater:
             delta:               Output of StateReconciliationEngine
             belief_updates:      Output of BeliefManager
             processing_time_ms:  How long the frame took to process
+            actions:             Optional detected HOI actions
         """
         frame_id   = enriched.frame_id
         scene      = enriched.scene
@@ -93,16 +96,21 @@ class WorldModelUpdater:
         # --- 3. Update relationships ---
         self._apply_relationship_changes(delta, frame_id)
 
-        # --- 4. Log frame metadata (must happen before history due to FK) ---
+        # --- 4. Log frame metadata (must happen before history/actions due to FK) ---
         self._log_frame(enriched, room_id, processing_time_ms)
 
-        # --- 5. Write history entries ---
+        # --- 5. Persist Actions (Human-Object Interactions) ---
+        effective_actions = actions if actions is not None else getattr(enriched, "actions", [])
+        if effective_actions:
+            self._apply_actions(effective_actions, frame_id)
+
+        # --- 6. Write history entries ---
         self._write_history(delta, frame_id)
 
-        # --- 6. Log raw observations ---
+        # --- 7. Log raw observations ---
         self._log_observations(enriched, frame_id)
 
-        # --- 7. Save world state snapshot ---
+        # --- 8. Save world state snapshot ---
         self._save_snapshot(frame_id)
 
         logger.info("Frame %d: World model update complete", frame_id)
@@ -380,6 +388,35 @@ class WorldModelUpdater:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _apply_actions(self, actions: List[Action], frame_id: int) -> None:
+        """Persist detected actions into the database actions table and record history."""
+        for act in actions:
+            try:
+                self._db.actions.insert(
+                    frame_id=frame_id,
+                    timestamp_s=act.timestamp_s,
+                    actor_id=act.actor_id,
+                    actor_label=act.actor_label,
+                    verb=act.verb,
+                    target_id=act.target_id,
+                    target_label=act.target_label,
+                    confidence=act.confidence,
+                    details=act.details,
+                    action_id=act.action_id,
+                )
+                # If significant state-change action, log to history
+                if act.verb in ("picked_up", "placed", "relocated"):
+                    self._db.history.record(
+                        frame_id=frame_id,
+                        object_id=act.target_id,
+                        change_type="action",
+                        field_name=act.verb,
+                        old_value=None,
+                        new_value=f"{act.actor_label}:{act.verb}",
+                    )
+            except Exception as e:
+                logger.warning("Failed to persist action %s at frame %d: %s", act.action_id, frame_id, e)
 
     def _upsert_attribute(
         self, object_id: str, key: str, value: str, frame_id: int

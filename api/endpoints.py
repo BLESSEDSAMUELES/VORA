@@ -22,18 +22,24 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from config import get_config
+from api.runtime import BusyError, Runtime
+from world_model.alert_engine import AnomalyAlertEngine, RestrictedZone
 from world_model.database import WorldModelDB
 from world_model.query_engine import QueryEngine
+from visualization.graph_exporter import WorldGraphExporter
+from visualization.timeline_plotter import TimelinePlotter
+from visualization.annotated_video import VideoAnnotator
 
 logger = logging.getLogger(__name__)
 
@@ -56,46 +62,93 @@ def create_app() -> FastAPI:
         redoc_url="/redoc",
     )
 
-    # CORS for dashboard
+    # CORS (only matters when the UI is served from a different origin)
+    origins = [o.strip() for o in config.cors_origins.split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=origins or ["*"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
-    # Initialize DB and query engine
+    # Initialize DB, query engine, and alert engine
     db = WorldModelDB(config)
     db.initialize()
     engine = QueryEngine(db, config)
+    alert_engine = AnomalyAlertEngine()
+    runtime      = Runtime(config)
+    runtime.warm_up()
 
     # Attach to app state for access in routes
-    app.state.db     = db
-    app.state.engine = engine
-    app.state.config = config
+    app.state.db           = db
+    app.state.engine       = engine
+    app.state.config       = config
+    app.state.alert_engine = alert_engine
+    app.state.runtime      = runtime
 
     # Register routers
-    app.include_router(world_router,   prefix="/api/world",   tags=["World Model"])
-    app.include_router(query_router,   prefix="/api/query",   tags=["Query"])
-    app.include_router(history_router, prefix="/api/history", tags=["History"])
-    app.include_router(system_router,  prefix="/api/system",  tags=["System"])
-    app.include_router(stream_router,  prefix="/api/stream",  tags=["Stream"])
-    app.include_router(frames_router,  prefix="/api/frames",  tags=["Frames"])
+    app.include_router(world_router,   prefix="/api/world",         tags=["World Model"])
+    app.include_router(query_router,   prefix="/api/query",         tags=["Query"])
+    app.include_router(history_router, prefix="/api/history",       tags=["History"])
+    app.include_router(system_router,  prefix="/api/system",        tags=["System"])
+    app.include_router(stream_router,  prefix="/api/stream",        tags=["Stream"])
+    app.include_router(frames_router,  prefix="/api/frames",        tags=["Frames"])
+    app.include_router(video_router,   prefix="/api/video",         tags=["Video Ingestion"])
+    app.include_router(viz_router,     prefix="/api/visualization", tags=["Visualization"])
+    app.include_router(actions_router, prefix="/api/actions",       tags=["Actions"])
+    app.include_router(alerts_router,  prefix="/api/alerts",        tags=["Alerts"])
+    app.include_router(live_router,    prefix="/api/live",          tags=["Live Camera"])
 
     # Attach state to routers
-    world_router.db      = db
-    world_router.engine  = engine
-    query_router.db      = db
-    query_router.engine  = engine
-    history_router.db    = db
-    system_router.config = config
-    system_router.db     = db
-    stream_router.db     = db
-    stream_router.config = config
-    frames_router.config = config
-    frames_router.db     = db
+    world_router.db         = db
+    world_router.engine     = engine
+    query_router.db         = db
+    query_router.engine     = engine
+    history_router.db       = db
+    actions_router.db       = db
+    alerts_router.db        = db
+    alerts_router.engine    = alert_engine
+    system_router.config    = config
+    system_router.db        = db
+    stream_router.db        = db
+    stream_router.config    = config
+    stream_router.alert_engine = alert_engine
+    frames_router.config    = config
+    frames_router.db        = db
+    video_router.config     = config
+    video_router.db         = db
+    video_router.runtime    = runtime
+    system_router.runtime   = runtime
+    live_router.runtime     = runtime
+    viz_router.config       = config
+    viz_router.db           = db
 
+    _mount_frontend(app)
     return app
+
+
+def _mount_frontend(app: FastAPI) -> None:
+    """Serve the built React app (frontend/dist) so one process runs everything."""
+    dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    index = dist / "index.html"
+    if not index.exists():
+        logger.info("frontend/dist not built — API only (run `npm run build` in frontend/)")
+        return
+
+    from fastapi.staticfiles import StaticFiles
+    if (dist / "assets").exists():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (dist / path).resolve()
+        if path and candidate.is_file() and dist.resolve() in candidate.parents:
+            return FileResponse(candidate)
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+    logger.info("Serving web UI from %s", dist)
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +192,11 @@ history_router = APIRouter()
 system_router  = APIRouter()
 stream_router  = APIRouter()
 frames_router  = APIRouter()
+video_router   = APIRouter()
+viz_router     = APIRouter()
+actions_router = APIRouter()
+alerts_router  = APIRouter()
+live_router    = APIRouter()
 
 
 # -----------
@@ -288,6 +346,78 @@ async def get_object_history(object_id: str):
 
 
 # -----------
+# Actions (HOI & Action Graph)
+# -----------
+
+@actions_router.get("/list", summary="List recent human-object interactions and actions")
+async def list_actions(limit: int = Query(50, description="Max actions to return")):
+    db: WorldModelDB = actions_router.db
+    rows = db.actions.list_all(limit=limit)
+    return {"actions": rows, "count": len(rows)}
+
+
+@actions_router.get("/target/{target_id}", summary="Get actions for a target object")
+async def get_target_actions(target_id: str):
+    db: WorldModelDB = actions_router.db
+    rows = db.actions.get_for_target(target_id)
+    return {"target_id": target_id, "actions": rows, "count": len(rows)}
+
+
+@actions_router.get("/actor/{actor_id}", summary="Get actions for an actor")
+async def get_actor_actions(actor_id: str):
+    db: WorldModelDB = actions_router.db
+    rows = db.actions.get_for_actor(actor_id)
+    return {"actor_id": actor_id, "actions": rows, "count": len(rows)}
+
+
+@actions_router.get("/frame/{frame_id}", summary="Get actions at a specific frame")
+async def get_frame_actions(frame_id: int):
+    db: WorldModelDB = actions_router.db
+    rows = db.actions.get_for_frame(frame_id)
+    return {"frame_id": frame_id, "actions": rows, "count": len(rows)}
+
+
+# -----------
+# Alerts Router
+# -----------
+
+class ZoneCreateRequest(BaseModel):
+    name: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    severity: str = "critical"
+
+
+@alerts_router.get("/recent", summary="List recent security & anomaly alerts")
+async def list_alerts(limit: int = Query(50, description="Max alerts to retrieve")):
+    engine: AnomalyAlertEngine = alerts_router.engine
+    alerts = engine.get_recent_alerts(limit=limit)
+    return {"alerts": [a.model_dump() for a in alerts], "count": len(alerts)}
+
+
+@alerts_router.post("/zones", summary="Create a restricted zone boundary")
+async def create_restricted_zone(req: ZoneCreateRequest):
+    engine: AnomalyAlertEngine = alerts_router.engine
+    engine.add_restricted_zone(name=req.name, x1=req.x1, y1=req.y1, x2=req.x2, y2=req.y2, severity=req.severity)
+    return {"success": True, "zone": req.model_dump()}
+
+
+@alerts_router.get("/zones", summary="List configured restricted zones")
+async def list_restricted_zones():
+    engine: AnomalyAlertEngine = alerts_router.engine
+    return {"zones": [z.model_dump() for z in engine.restricted_zones], "count": len(engine.restricted_zones)}
+
+
+@alerts_router.post("/clear", summary="Clear alerts history")
+async def clear_alerts():
+    engine: AnomalyAlertEngine = alerts_router.engine
+    engine.clear()
+    return {"success": True}
+
+
+# -----------
 # System
 # -----------
 
@@ -302,6 +432,20 @@ async def health():
         "objects_present": obj_count,
         "db_path":       str(system_router.config.db_path),
     }
+
+
+@system_router.get("/status", summary="Processing status: idle, video job or live session")
+async def runtime_status():
+    return system_router.runtime.status()
+
+
+@system_router.post("/reset", summary="Clear the world model and all saved frames")
+async def reset_world():
+    try:
+        await asyncio.to_thread(system_router.runtime.reset)
+    except BusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"success": True}
 
 
 @system_router.get("/stats", summary="Processing statistics")
@@ -396,6 +540,14 @@ async def sse_events(request: Request):
                         ).fetchall()
                         for c in changes:
                             yield _sse("object_changed", dict(c))
+
+                    # ── alert events ──
+                    alert_eng: Optional[AnomalyAlertEngine] = getattr(stream_router, "alert_engine", None)
+                    if alert_eng:
+                        recent_alerts = alert_eng.get_recent_alerts(limit=10)
+                        for a in recent_alerts:
+                            if a.frame_id == current_frame_id:
+                                yield _sse("alert", a.model_dump())
 
                     # ── pipeline stage done ──
                     yield _sse("pipeline_stage", {"stage": "idle", "frame_id": current_frame_id})
@@ -646,3 +798,185 @@ async def get_model_json():
             ) if present else 0,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Video Router — Ingestion & Upload
+# ---------------------------------------------------------------------------
+
+VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
+
+
+def _safe_video_name(name: str) -> str:
+    """Strip any path and odd characters from a client-supplied file name."""
+    import re
+    base = Path(name or "video").name
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._") or "video"
+    return f"{stem[:60]}{Path(base).suffix.lower()}"
+
+
+@video_router.post("/upload", summary="Upload a video and process it into the world model")
+async def upload_video(
+    file: UploadFile = File(...),
+    reset_db: bool = Query(True, description="Start a fresh world model for this video"),
+):
+    config = video_router.config
+    runtime: Runtime = video_router.runtime
+
+    safe = _safe_video_name(file.filename)
+    ext = Path(safe).suffix
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format '{ext or 'none'}'. Use one of: {', '.join(sorted(VIDEO_EXTS))}",
+        )
+    status = runtime.status()
+    if status["mode"] != "idle":
+        raise HTTPException(status_code=409, detail="Busy: finish the current video or live session first.")
+
+    config.videos_dir.mkdir(parents=True, exist_ok=True)
+    destination = config.videos_dir / safe
+    if destination.exists():
+        destination = config.videos_dir / f"{Path(safe).stem}_{int(time.time())}{ext}"
+
+    limit = config.max_upload_mb * 1024 * 1024
+    written = 0
+    try:
+        with open(destination, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > limit:
+                    raise HTTPException(status_code=413, detail=f"File too large (max {config.max_upload_mb} MB)")
+                f.write(chunk)
+    except HTTPException:
+        destination.unlink(missing_ok=True)
+        raise
+
+    import cv2
+    cap = cv2.VideoCapture(str(destination))
+    ok = cap.isOpened() and cap.read()[0]
+    cap.release()
+    if not ok:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="The file could not be read as a video.")
+
+    try:
+        job = runtime.start_video_job(destination, display_name=file.filename or safe, reset=reset_db)
+    except BusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"status": "processing_started", "job_id": job.job_id, "filename": destination.name}
+
+
+@video_router.get("/list", summary="List video files already on the server")
+async def list_videos():
+    config = video_router.config
+    if not config.videos_dir.exists():
+        return {"videos": [], "count": 0}
+    files = []
+    for p in config.videos_dir.iterdir():
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+            stat = p.stat()
+            files.append({
+                "filename":    p.name,
+                "size_mb":     round(stat.st_size / (1024 * 1024), 2),
+                "modified_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+            })
+    files.sort(key=lambda x: x["modified_at"], reverse=True)
+    return {"videos": files, "count": len(files)}
+
+
+@video_router.post("/process-existing", summary="Process a video already on the server")
+async def process_existing_video(
+    filename: str = Query(..., description="File name in the videos folder"),
+    reset_db: bool = Query(True),
+):
+    config = video_router.config
+    target_path = (config.videos_dir / Path(filename).name)
+    if not target_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Video '{filename}' not found")
+    try:
+        job = video_router.runtime.start_video_job(target_path, display_name=target_path.name, reset=reset_db)
+    except BusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"status": "processing_started", "job_id": job.job_id, "filename": target_path.name}
+
+
+@video_router.post("/cancel", summary="Cancel the running video job")
+async def cancel_video_job():
+    if not video_router.runtime.cancel_job():
+        raise HTTPException(status_code=409, detail="No video is being processed.")
+    return {"success": True}
+
+
+# ---------------------------------------------------------------------------
+# Live Camera Router
+# ---------------------------------------------------------------------------
+
+class LiveStartRequest(BaseModel):
+    reset_db: bool = False
+
+
+@live_router.post("/start", summary="Start a live camera session")
+async def live_start(req: LiveStartRequest | None = None):
+    runtime: Runtime = live_router.runtime
+    try:
+        if req and req.reset_db:
+            await asyncio.to_thread(runtime.reset)
+        session = await asyncio.to_thread(runtime.start_live)
+    except BusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"session_id": session.session_id, "base_ts": session.base_ts}
+
+
+@live_router.post("/{session_id}/frame", summary="Analyse one camera frame (JPEG body)")
+async def live_frame(session_id: str, request: Request):
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty frame")
+    if len(body) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Frame too large")
+    try:
+        return await asyncio.to_thread(live_router.runtime.process_live_frame, session_id, body)
+    except LookupError as exc:
+        raise HTTPException(status_code=410, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@live_router.post("/{session_id}/stop", summary="Stop a live camera session")
+async def live_stop(session_id: str):
+    result = await asyncio.to_thread(live_router.runtime.stop_live, session_id)
+    return {"success": True, "session": result}
+
+
+# ---------------------------------------------------------------------------
+# Visualization Router — Graph & Timeline Exports
+# ---------------------------------------------------------------------------
+
+@viz_router.get("/export-graph", summary="Export interactive HTML knowledge graph")
+async def export_graph():
+    config = viz_router.config
+    db = viz_router.db
+    exporter = WorldGraphExporter(db)
+    html_path = config.frames_dir.parent / "world_graph.html"
+    exporter.export_html(html_path)
+    return FileResponse(
+        path=str(html_path),
+        media_type="text/html",
+        filename="vora_world_graph.html",
+    )
+
+
+@viz_router.get("/timeline-image", summary="Export confidence trajectory chart")
+async def export_timeline():
+    config = viz_router.config
+    db = viz_router.db
+    plotter = TimelinePlotter(db)
+    img_path = config.frames_dir.parent / "confidence_timeline.png"
+    plotter.plot_confidence_trajectories(img_path)
+    return FileResponse(
+        path=str(img_path),
+        media_type="image/png",
+        filename="vora_confidence_timeline.png",
+    )
+

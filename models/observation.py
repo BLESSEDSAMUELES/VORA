@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Any
 
 from pydantic import BaseModel, Field
 
+from models.action import Action
 from models.object import DetectedObject
 from models.relationship import DetectedRelationship
 
@@ -53,11 +54,13 @@ class EnrichedScene(BaseModel):
       - derived_relationships (from bounding box spatial analysis)
       - inferred_room_type
       - scene_context (ambient descriptors)
+      - actions (Human-Object Interactions)
     """
     scene:                  SceneFrame
     derived_relationships:  List[DetectedRelationship] = Field(default_factory=list)
     inferred_room_type:     Optional[str] = None
     scene_context:          Dict[str, Any] = Field(default_factory=dict)
+    actions:                List[Action] = Field(default_factory=list)
 
     @property
     def frame_id(self) -> int:

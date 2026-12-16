@@ -22,11 +22,16 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 from config import get_config
 from video.frame_reader import FrameReader
 from vision.detector import VisionDetector
 from vision.cv_detector import CVDetector
+from vision.embeddings import AppearanceEmbedder
 from vision.parser import SceneParser
 from vision.scene_understanding import SceneUnderstanding
 from models.object import BoundingBox, DetectedObject
@@ -67,14 +72,18 @@ class WorldModelPipeline:
     6. WorldModelUpdater → atomic DB write
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cv_detector: CVDetector | None = None,
+                 embedder: AppearanceEmbedder | None = None) -> None:
         self.config = get_config()
+        self.use_vlm = self.config.use_vlm
         self.db     = WorldModelDB(self.config)
         self.db.initialize()
 
         self.reader       = FrameReader(self.config)
         self.detector     = VisionDetector(self.config)
-        self.cv_detector  = CVDetector()           # YOLOv8 — primary object detector
+        # Heavy models can be passed in so a reset doesn't reload them.
+        self.cv_detector  = cv_detector or CVDetector()       # YOLOv8 — primary detector
+        self.embedder     = embedder or AppearanceEmbedder()  # Visual Re-ID embeddings
         self.parser       = SceneParser()
         self.understander = SceneUnderstanding()
         self.reconciler   = StateReconciliationEngine(
@@ -103,178 +112,219 @@ class WorldModelPipeline:
             )
             return False
 
-    def process_video(self, video_path: Path, skip_vlm_check: bool = False) -> dict:
+    def next_frame_id(self) -> int:
+        """The id the next processed frame should get (continues after the DB's latest)."""
+        row = self.db.frames.get_latest()
+        return (row["frame_id"] + 1) if row else 1
+
+    def process_frame(
+        self,
+        image: "Image.Image",
+        frame_id: int,
+        timestamp_s: float,
+    ) -> dict:
+        """
+        Run one frame through the full pipeline and write it to the world model.
+
+        Shared by video processing and the live-camera endpoint.
+
+        Returns:
+            dict with frame_id, timestamp_s, room, elapsed_ms, delta summary and
+            the YOLO detections (pixel bboxes in the frame's own size).
+        """
+        start_time = time.monotonic()
+
+        # ── 1a. YOLOv8 CV detection (primary — always has bboxes) ──
+        cv_detections = []
+        if self.cv_detector.is_available():
+            cv_detections = self.cv_detector.detect(image)
+            logger.debug("  CV (YOLO): %d objects detected", len(cv_detections))
+
+        # ── 1b. VLM for room context only (best-effort, skipped if disabled) ──
+        raw_text = (
+            self.detector.analyze_frame(image, frame_id) if self.use_vlm else None
+        )
+
+        # ── 2a. If YOLO found objects, build SceneFrame from CV results ──
+        if cv_detections or not self.use_vlm:
+            det_objects = []
+            for i, det in enumerate(cv_detections):
+                cls_name = det.class_name.capitalize()
+                emb = self.embedder.extract_embedding(
+                    image, [det.x1, det.y1, det.x2, det.y2],
+                )
+                det_objects.append(DetectedObject(
+                    id=f"cv_{frame_id:04d}_{i:03d}",
+                    **{"class": cls_name},
+                    label=cls_name,
+                    location=det.location_hint,
+                    bbox=BoundingBox(x1=det.x1, y1=det.y1, x2=det.x2, y2=det.y2),
+                    confidence=det.confidence,
+                    embedding=emb,
+                ))
+
+            # Use VLM text to infer room, fall back to parser heuristics
+            vlm_scene = self.parser.parse(raw_text or "", frame_id, timestamp_s)
+            room = vlm_scene.room if vlm_scene.room != "Unknown" else "office"
+
+            scene = SceneFrame(
+                frame_id=frame_id,
+                timestamp_s=timestamp_s,
+                room=room,
+                objects=det_objects,
+                relationships=[],
+                raw_vlm_text=raw_text or "",
+                parse_success=True,
+                parse_errors=[],
+            )
+        else:
+            # ── 2b. Fallback to VLM parsing if YOLO found nothing ──
+            scene = self.parser.parse(raw_text or "", frame_id, timestamp_s)
+
+        # 3. Enrich with spatial reasoning
+        enriched = self.understander.enrich(scene)
+
+        # 4. Reconcile against world model
+        delta = self.reconciler.reconcile(enriched)
+
+        # 5. Belief scoring
+        present_ids = [r["object_id"] for r in self.db.objects.list_present()]
+        belief_updates = self.belief_mgr.process_delta(delta, present_ids)
+
+        # 6. Atomic DB write
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+        self.updater.apply(enriched, delta, belief_updates, elapsed_ms)
+
+        return {
+            "frame_id":    frame_id,
+            "timestamp_s": timestamp_s,
+            "room":        scene.room,
+            "elapsed_ms":  round(elapsed_ms, 1),
+            "summary":     delta.summary(),
+            "detections": [
+                {
+                    "class_name": d.class_name,
+                    "confidence": round(d.confidence, 3),
+                    "x1": d.x1, "y1": d.y1, "x2": d.x2, "y2": d.y2,
+                }
+                for d in cv_detections
+            ],
+        }
+
+    def process_video(
+        self,
+        video_path: Path,
+        skip_vlm_check: bool = False,
+        start_frame_id: int | None = None,
+        on_progress=None,
+        should_cancel=None,
+    ) -> dict:
         """
         Process an entire video file through the world model pipeline.
 
         Args:
             video_path:      Path to the video file
             skip_vlm_check:  Skip Ollama availability check (for testing)
+            start_frame_id:  First frame id to use (default: continue after DB's latest)
+            on_progress:     Optional callback(done: int, total: int, result: dict)
+            should_cancel:   Optional callable returning True to stop early
 
         Returns:
             Summary dict with processing stats
         """
-        if not skip_vlm_check and not self.check_ollama():
+        if self.use_vlm and not skip_vlm_check and not self.check_ollama():
             raise RuntimeError("Vision model unavailable. See logs for details.")
+        if not self.use_vlm:
+            logger.info("VLM disabled (VWM_USE_VLM=false) — running YOLO-only, room inferred heuristically")
 
         info = self.reader.get_video_info(video_path)
-
-        approx_frames = round(info["duration_s"] * self.config.target_fps)
+        approx_frames = max(1, round(info["duration_s"] * self.config.target_fps))
         logger.info(
             "Starting pipeline: %s | %.1fs | %.0f FPS source | ~%d frames to process",
             video_path.name, info["duration_s"], info["fps"], approx_frames,
         )
 
+        if start_frame_id is None:
+            start_frame_id = self.next_frame_id()
+
         frames_processed = 0
         total_time_ms    = 0.0
+        cancelled        = False
 
-        for frame_data in self.reader.read(video_path):
-            start_time = time.monotonic()
-
-            logger.info(
-                "=== Frame %d (t=%.1fs) ===",
-                frame_data.frame_id, frame_data.timestamp_s,
-            )
-
+        for frame_data in self.reader.read(video_path, start_frame_id=start_frame_id):
+            if should_cancel and should_cancel():
+                cancelled = True
+                logger.info("Processing of %s cancelled", video_path.name)
+                break
             try:
-                # ── 1a. YOLOv8 CV detection (primary — always has bboxes) ──
-                cv_detections = []
-                if self.cv_detector.is_available():
-                    cv_detections = self.cv_detector.detect(frame_data.image)
-                    logger.info(
-                        "  CV (YOLO): %d objects detected", len(cv_detections)
-                    )
-
-                # ── 1b. VLM for room context only (best-effort) ──
-                raw_text = self.detector.analyze_frame(
-                    frame_data.image, frame_data.frame_id
+                result = self.process_frame(
+                    frame_data.image, frame_data.frame_id, frame_data.timestamp_s,
                 )
-
-                # ── 2a. If YOLO found objects, build SceneFrame from CV results ──
-                if cv_detections:
-                    det_objects = []
-                    for i, det in enumerate(cv_detections):
-                        cls_name = det.class_name.capitalize()
-                        det_objects.append(DetectedObject(
-                            id=f"cv_{frame_data.frame_id:04d}_{i:03d}",
-                            **{"class": cls_name},
-                            label=cls_name,
-                            location=det.location_hint,
-                            bbox=BoundingBox(
-                                x1=det.x1, y1=det.y1,
-                                x2=det.x2, y2=det.y2,
-                            ),
-                            confidence=det.confidence,
-                        ))
-
-                    # Use VLM text to infer room, fall back to parser heuristics
-                    vlm_scene = self.parser.parse(
-                        raw_text or "", frame_data.frame_id, frame_data.timestamp_s
-                    )
-                    room = vlm_scene.room if vlm_scene.room != "Unknown" else "office"
-
-                    scene = SceneFrame(
-                        frame_id=frame_data.frame_id,
-                        timestamp_s=frame_data.timestamp_s,
-                        room=room,
-                        objects=det_objects,
-                        relationships=[],
-                        raw_vlm_text=raw_text or "",
-                        parse_success=True,
-                        parse_errors=[],
-                    )
-                else:
-                    # ── 2b. Fallback to VLM parsing if YOLO unavailable ──
-                    scene = self.parser.parse(
-                        raw_text or "", frame_data.frame_id, frame_data.timestamp_s
-                    )
-
-                logger.info(
-                    "  Parsed: %d objects in '%s' (success=%s, source=%s)",
-                    scene.object_count, scene.room, scene.parse_success,
-                    'yolo' if cv_detections else 'vlm',
-                )
-
-                # 3. Enrich with spatial reasoning
-                enriched = self.understander.enrich(scene)
-
-                # 4. Reconcile against world model
-                delta = self.reconciler.reconcile(enriched)
-
-                # 5. Belief scoring
-                present_ids = [
-                    r["object_id"] for r in self.db.objects.list_present()
-                ]
-                belief_updates = self.belief_mgr.process_delta(delta, present_ids)
-
-                # 6. Atomic DB write
-                elapsed_ms = (time.monotonic() - start_time) * 1000
-                self.updater.apply(enriched, delta, belief_updates, elapsed_ms)
-
-                frames_processed += 1
-                total_time_ms    += elapsed_ms
-
-                logger.info(
-                    "  [OK] Frame %d done in %.0fms | %s",
-                    frame_data.frame_id, elapsed_ms, delta.summary(),
-                )
-
             except Exception as e:
                 logger.exception("Frame %d failed: %s", frame_data.frame_id, e)
                 continue
 
-        avg_ms = total_time_ms / frames_processed if frames_processed > 0 else 0
-
-        # ---------------------------------------------------------------
-        # POST-PROCESSING: Purge hallucinations & boost survivors
-        # ---------------------------------------------------------------
-        # Adaptive threshold: for short videos don't require many confirmations.
-        # YOLO detections are already accurate — be lenient.
-        # For videos with many frames, require more confirmations to filter noise.
-        if frames_processed <= 6:
-            MIN_FRAMES_SEEN = 1      # Every detection counts in short videos
-        elif frames_processed <= 15:
-            MIN_FRAMES_SEEN = 2
-        else:
-            MIN_FRAMES_SEEN = 3      # Conservative for long videos
-
-        MIN_PRESENT_CONF = 0.40      # Low floor — YOLO detections start at 0.35+
-
-        all_objects = self.db.objects.list_all()
-        purged = 0
-        boosted = 0
-        for obj_row in all_objects:
-            obj_id    = obj_row["object_id"]
-            status    = obj_row["status"]
-            first_seen = obj_row["first_seen"]
-            last_seen  = obj_row["last_seen"]
-            conf       = obj_row["confidence"]
-            span       = last_seen - first_seen + 1
-
-            if status == "present" and span < MIN_FRAMES_SEEN and conf < 0.50:
-                # Only purge very-low-confidence objects seen in too few frames
-                self.db.objects.update_status(obj_id, "absent", frames_processed)
-                self.db.objects.update_confidence(obj_id, 0.10, frames_processed)
-                purged += 1
-            elif status == "present" and conf < MIN_PRESENT_CONF:
-                # Boost objects that are present but confidence dipped low
-                self.db.objects.update_confidence(obj_id, MIN_PRESENT_CONF, frames_processed)
-                boosted += 1
-
-        if purged or boosted:
+            frames_processed += 1
+            total_time_ms    += result["elapsed_ms"]
             logger.info(
-                "Post-processing: purged %d hallucinations, boosted %d objects to %.0f%%",
-                purged, boosted, MIN_PRESENT_CONF * 100,
+                "  [OK] Frame %d done in %.0fms | %s",
+                frame_data.frame_id, result["elapsed_ms"], result["summary"],
             )
+            if on_progress:
+                on_progress(frames_processed, max(approx_frames, frames_processed), result)
+
+        avg_ms = total_time_ms / frames_processed if frames_processed > 0 else 0
+        self.finalize(frames_processed)
 
         summary = {
             "frames_processed": frames_processed,
             "total_time_s":     round(total_time_ms / 1000, 1),
             "avg_frame_ms":     round(avg_ms, 0),
+            "cancelled":        cancelled,
             "world_model":      self._world_model_summary(),
         }
         logger.info("Pipeline complete: %s", summary)
         return summary
+
+    def finalize(self, frames_processed: int) -> None:
+        """
+        Post-processing after a batch: purge one-off low-confidence detections
+        and lift present objects to a confidence floor.
+
+        Adaptive threshold: short runs don't require many confirmations;
+        longer runs require more to filter noise.
+        """
+        if frames_processed <= 0:
+            return
+        if frames_processed <= 6:
+            min_frames_seen = 1
+        elif frames_processed <= 15:
+            min_frames_seen = 2
+        else:
+            min_frames_seen = 3
+        min_present_conf = 0.40      # Low floor — YOLO detections start at 0.35+
+
+        latest = self.next_frame_id() - 1
+        purged = boosted = 0
+        for obj_row in self.db.objects.list_all():
+            if obj_row["status"] != "present":
+                continue
+            obj_id = obj_row["object_id"]
+            conf   = obj_row["confidence"]
+            span   = obj_row["last_seen"] - obj_row["first_seen"] + 1
+            if span < min_frames_seen and conf < 0.50:
+                self.db.objects.update_status(obj_id, "absent", latest)
+                self.db.objects.update_confidence(obj_id, 0.10, latest)
+                purged += 1
+            elif conf < min_present_conf:
+                self.db.objects.update_confidence(obj_id, min_present_conf, latest)
+                boosted += 1
+
+        if purged or boosted:
+            logger.info(
+                "Post-processing: purged %d hallucinations, boosted %d objects to %.0f%%",
+                purged, boosted, min_present_conf * 100,
+            )
 
     def query(self, question: str) -> str:
         """Ask a question about the current world model."""
@@ -306,6 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--every-frame", action="store_true", help="Process every single frame (useful for short test videos)")
     p.add_argument("--reset-db", action="store_true", help="Clear the existing world model database before starting")
     p.add_argument("--skip-vlm-check", action="store_true", help="Skip Ollama availability check")
+    p.add_argument("--no-vlm", action="store_true", help="Run YOLO-only: never call Ollama/VLM, even per-frame")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG","INFO","WARNING","ERROR"])
     return p
 
@@ -319,6 +370,10 @@ def main() -> int:
     if args.every_frame:
         import os
         os.environ["VWM_TARGET_FPS"] = "999" # Hack to force frame_interval=1 in FrameReader
+
+    if args.no_vlm:
+        import os
+        os.environ["VWM_USE_VLM"] = "false"
 
     if args.reset_db:
         db_path = get_config().db_path

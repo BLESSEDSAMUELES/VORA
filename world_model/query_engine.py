@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 class QueryIntent:
+    CAUSAL_EXPLANATION = "CAUSAL_EXPLANATION" # "Why did the cup move?", "Who moved the laptop?"
     LOCATE_OBJECT  = "LOCATE_OBJECT"    # "Where is the laptop?"
     LIST_CLASS     = "LIST_CLASS"        # "List all chairs"
     COUNT_CLASS    = "COUNT_CLASS"       # "How many people are visible?"
@@ -51,15 +52,24 @@ class QueryIntent:
 
 # Keyword patterns for fallback intent classification (no LLM needed)
 INTENT_PATTERNS = {
+    QueryIntent.CAUSAL_EXPLANATION: [
+        r"why did (the )?(\w+)",
+        r"why is (the )?(\w+)",
+        r"who (took|moved|used|picked up|placed|relocated|touched|carried|held|sat on) (the )?(\w+)",
+        r"who is (holding|carrying|using|sitting on) (the )?(\w+)",
+        r"what happened to (the )?(\w+)",
+        r"how did (the )?(\w+) (move|get|end up)",
+        r"cause of (the )?(\w+)",
+    ],
+    QueryIntent.CLASS_FILTER:   [r"electronic", r"furniture", r"device", r"all (chairs|tables|laptops|bottles|people)"],
+    QueryIntent.ROOM_FILTER:    [r"in (?:the )?(kitchen|office|bedroom|living|bathroom|classroom)"],
     QueryIntent.LOCATE_OBJECT:  [r"where is", r"where are", r"where('s| is| are) the", r"find", r"locate", r"what about"],
     QueryIntent.COUNT_CLASS:    [r"how many", r"count", r"number of"],
     QueryIntent.TEMPORAL_DIFF:  [r"changed since", r"what changed", r"since frame", r"different from"],
     QueryIntent.WORLD_DUMP:     [r"show.*(world|model|everything)", r"current world", r"all objects"],
     QueryIntent.STATUS_FILTER:  [r"disappear", r"missing", r"absent", r"gone", r"removed"],
     QueryIntent.OBJECT_HISTORY: [r"history of", r"timeline", r"when was", r"track"],
-    QueryIntent.ROOM_FILTER:    [r"in the? (kitchen|office|bedroom|living|bathroom|classroom)"],
     QueryIntent.LOCATION_FILTER:[r"on the", r"near the", r"under the", r"next to"],
-    QueryIntent.CLASS_FILTER:   [r"electronic", r"furniture", r"device", r"all (chairs|tables|laptops|bottles|people)"],
     QueryIntent.CONFIDENCE:     [r"uncertain", r"confidence", r"reliable", r"trust"],
     QueryIntent.LIST_CLASS:     [r"show all (\w+)s?", r"all (\w+)s?"],
 }
@@ -198,7 +208,9 @@ class QueryEngine:
                 if re.search(pattern, q_lower):
                     return intent
 
-        # LLM fallback
+        # LLM fallback (skipped entirely when VLM/LLM is disabled)
+        if not self._config.use_vlm:
+            return QueryIntent.UNKNOWN
         llm_intent = self._llm_classify(question)
         return llm_intent or QueryIntent.UNKNOWN
 
@@ -245,7 +257,10 @@ class QueryEngine:
     ) -> tuple[Any, int]:
         """Dispatch to the correct query handler. Returns (data, count)."""
 
-        if intent == QueryIntent.LOCATE_OBJECT:
+        if intent == QueryIntent.CAUSAL_EXPLANATION:
+            return self._query_causal(question)
+
+        elif intent == QueryIntent.LOCATE_OBJECT:
             return self._query_locate(question)
 
         elif intent == QueryIntent.LIST_CLASS:
@@ -285,6 +300,71 @@ class QueryEngine:
     # ------------------------------------------------------------------
     # Query Handlers
     # ------------------------------------------------------------------
+
+    def _query_causal(self, question: str) -> tuple[Any, int]:
+        """
+        Investigate causal explanations:
+        'Why did the cup move?'
+        'Who picked up the bottle?'
+        'Who is sitting on the chair?'
+        'Who moved the laptop?'
+        """
+        target = None
+        match = re.search(
+            r"(?:why did|who moved|who took|who picked up|who placed|who relocated|who touched|who carried|who held|who sat on|who is holding|who is carrying|who is using|who is sitting on|what happened to|how did|cause of)\s+(?:the\s+)?(\w+)",
+            question,
+            re.IGNORECASE,
+        )
+        if match:
+            target = match.group(1).lower().rstrip("s?")
+        else:
+            target = self._extract_object_name(question)
+
+        verb_hint = None
+        for v in ("sitting_on", "sitting on", "holding", "carrying", "picked up", "picked_up", "placed", "relocated", "moved"):
+            if v in question.lower():
+                verb_hint = v.replace(" ", "_")
+                break
+
+        actions: List[dict] = []
+        matching_objects: List[WorldObject] = []
+        hist_rows: List[dict] = []
+
+        if target:
+            rows = self._db.objects.search_by_class_fuzzy(target, status=None)
+            if not rows:
+                rows = self._db.objects.find_by_class(target, status=None)
+            
+            matching_objects = [WorldObject.from_db_row(r) for r in rows]
+
+            for obj in matching_objects:
+                target_actions = self._db.actions.get_for_target(obj.object_id)
+                actions.extend(target_actions)
+
+                obj_hist = self._db.history.for_object(obj.object_id)
+                hist_rows.extend(obj_hist)
+
+        if not actions and target:
+            all_acts = self._db.actions.list_all(100)
+            actions = [
+                a for a in all_acts
+                if target in a.get("target_label", "").lower()
+                or target in a.get("target_id", "").lower()
+            ]
+
+        if verb_hint and actions:
+            matched_verb = [a for a in actions if a.get("verb") == verb_hint]
+            if matched_verb:
+                actions = matched_verb
+
+        payload = {
+            "target": target or "object",
+            "verb_hint": verb_hint,
+            "actions": actions,
+            "history": hist_rows,
+            "objects": matching_objects,
+        }
+        return payload, len(actions) or len(hist_rows)
 
     def _query_locate(self, question: str) -> tuple:
         """Find where a specific object is and retrieve its history for rich answers."""
@@ -528,12 +608,15 @@ class QueryEngine:
         if intent == QueryIntent.COUNT_CLASS and isinstance(data, dict) and "custom_answer" in data:
             return template_answer
 
-        # For simple class/location filters, template is already great
+        # For simple class/location filters and causal queries, template is already great
         if intent in (QueryIntent.CLASS_FILTER, QueryIntent.STATUS_FILTER,
-                      QueryIntent.WORLD_DUMP, QueryIntent.ROOM_FILTER):
+                      QueryIntent.WORLD_DUMP, QueryIntent.ROOM_FILTER,
+                      QueryIntent.CAUSAL_EXPLANATION):
             return template_answer
 
-        # Try LLM for richer locate/history answers
+        # Try LLM for richer locate/history answers (skipped when VLM/LLM disabled)
+        if not self._config.use_vlm:
+            return template_answer
         try:
             client = self._get_llm_client()
             if client is None:
@@ -580,7 +663,58 @@ class QueryEngine:
         Confident, specific template-based answers using actual world model data.
         These are always correct because they come directly from the DB.
         """
-        if intent == QueryIntent.LOCATE_OBJECT:
+        if intent == QueryIntent.CAUSAL_EXPLANATION:
+            if not isinstance(data, dict):
+                return "No causal events or interactions were found."
+
+            target = data.get("target", "object")
+            actions = data.get("actions", [])
+            hist = data.get("history", [])
+
+            if actions:
+                sorted_acts = sorted(actions, key=lambda a: a.get("frame_id", 0))
+                event_descriptions = []
+                for act in sorted_acts[-3:]:
+                    frame = act.get("frame_id", 0)
+                    ts = act.get("timestamp_s", 0.0)
+                    actor = act.get("actor_label", "Person")
+                    verb = act.get("verb", "interacted with").replace("_", " ")
+                    t_label = act.get("target_label", target)
+                    details = act.get("details", {})
+                    if isinstance(details, str):
+                        try:
+                            import json
+                            details = json.loads(details)
+                        except Exception:
+                            details = {}
+
+                    extra = ""
+                    if verb == "picked up" and details.get("initial_location"):
+                        extra = f" from {details['initial_location']}"
+                    elif verb == "placed" and details.get("new_location"):
+                        extra = f" at {details['new_location']}"
+                    elif verb == "sitting on" and details.get("chair_type"):
+                        extra = f" ({details['chair_type']})"
+
+                    event_descriptions.append(
+                        f"At frame {frame} (t={ts:.1f}s), {actor} {verb} the {t_label}{extra}."
+                    )
+                return " ".join(event_descriptions)
+
+            if hist:
+                movement_events = [
+                    h for h in hist if h.get("change_type") in ("moved", "action") or h.get("field_name") == "location"
+                ]
+                if movement_events:
+                    latest = movement_events[-1]
+                    f_id = latest.get("frame_id", 0)
+                    old_v = latest.get("old_value", "unknown")
+                    new_v = latest.get("new_value", "unknown")
+                    return f"The {target} moved from {old_v} to {new_v} at frame {f_id}."
+
+            return f"No movement, interactions, or causal actions were recorded for {target}."
+
+        elif intent == QueryIntent.LOCATE_OBJECT:
             if not data:
                 present = self._db.objects.list_present()
                 if present:

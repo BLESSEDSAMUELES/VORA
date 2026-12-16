@@ -22,11 +22,14 @@ class ObjectStatus(str, Enum):
 
 
 class BoundingBox(BaseModel):
-    """Axis-aligned bounding box in pixel coordinates."""
+    """Axis-aligned bounding box in pixel coordinates with optional 3D depth."""
     x1: float
     y1: float
     x2: float
     y2: float
+    depth_z: Optional[float] = None      # Normalized depth in [0.0, 1.0] (0=closest)
+    distance_m: Optional[float] = None   # Estimated metric distance in meters
+    velocity: Optional[Tuple[float, float]] = None
 
     @field_validator("x2")
     @classmethod
@@ -76,10 +79,10 @@ class BoundingBox(BaseModel):
         return [self.x1, self.y1, self.x2, self.y2]
 
     @classmethod
-    def from_list(cls, coords: List[float]) -> "BoundingBox":
+    def from_list(cls, coords: List[float], depth_z: Optional[float] = None) -> "BoundingBox":
         if len(coords) != 4:
             raise ValueError(f"Expected [x1,y1,x2,y2], got {coords}")
-        return cls(x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3])
+        return cls(x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3], depth_z=depth_z)
 
 
 class DetectedObject(BaseModel):
@@ -96,6 +99,10 @@ class DetectedObject(BaseModel):
     bbox:        Optional[BoundingBox] = None
     confidence:  float = Field(default=0.8, ge=0.0, le=1.0)
     attributes:  Dict[str, Any] = Field(default_factory=dict)
+    embedding:   Optional[List[float]] = None
+    velocity:    Optional[Tuple[float, float]] = None
+    depth_z:     Optional[float] = None
+    distance_m:  Optional[float] = None
 
     model_config = {"populate_by_name": True}
 
@@ -124,6 +131,10 @@ class WorldObject(BaseModel):
     last_seen:    int = 0
     last_updated: int = 0
     attributes:   Dict[str, Any] = Field(default_factory=dict)
+    embedding:    Optional[List[float]] = None
+    velocity:     Optional[Tuple[float, float]] = None
+    depth_z:      Optional[float] = None
+    distance_m:   Optional[float] = None
 
     model_config = {"use_enum_values": True}
 
@@ -135,7 +146,18 @@ class WorldObject(BaseModel):
             bbox = BoundingBox(
                 x1=row["bbox_x1"], y1=row["bbox_y1"],
                 x2=row["bbox_x2"], y2=row["bbox_y2"],
+                depth_z=row.get("depth_z"),
             )
+        attrs = json.loads(row.get("attributes") or "{}")
+        emb = attrs.get("embedding")
+        vel = attrs.get("velocity")
+        depth_z = row.get("depth_z") or attrs.get("depth_z")
+        dist_m = attrs.get("distance_m")
+        if vel and isinstance(vel, list) and len(vel) == 2:
+            vel = (float(vel[0]), float(vel[1]))
+        else:
+            vel = None
+
         return cls(
             object_id=row["object_id"],
             class_name=row["class"],
@@ -148,7 +170,11 @@ class WorldObject(BaseModel):
             first_seen=row.get("first_seen", 0),
             last_seen=row.get("last_seen", 0),
             last_updated=row.get("last_updated", 0),
-            attributes=json.loads(row.get("attributes") or "{}"),
+            attributes=attrs,
+            embedding=emb,
+            velocity=vel,
+            depth_z=depth_z,
+            distance_m=dist_m,
         )
 
     @property

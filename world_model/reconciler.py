@@ -34,6 +34,8 @@ from models.world_state import (
     RelationshipChange,
 )
 from world_model.database import WorldModelDB
+from vision.embeddings import cosine_similarity
+from world_model.kalman_tracker import MultiObjectKalmanTracker
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +54,10 @@ class StateReconciliationEngine:
 
     Returns a ReconciliationDelta describing exactly what changed.
 
-    This is a pure computation step — it does NOT write to the DB.
-    The WorldModelUpdater applies the delta after belief scoring.
+    Integrates:
+    1. Kalman kinematic motion predictions across frames
+    2. Visual appearance Re-ID embeddings for cross-quadrant tracking
+    3. Multi-tier geometric IoU and fuzzy label reconciliation
     """
 
     def __init__(
@@ -61,10 +65,13 @@ class StateReconciliationEngine:
         db: WorldModelDB,
         iou_threshold: float = 0.40,
         label_sim_threshold: float = 0.75,
+        reid_threshold: float = 0.70,
     ) -> None:
-        self._db                 = db
-        self._iou_threshold      = iou_threshold
+        self._db                  = db
+        self._iou_threshold       = iou_threshold
         self._label_sim_threshold = label_sim_threshold
+        self._reid_threshold      = reid_threshold
+        self._kalman_tracker      = MultiObjectKalmanTracker()
 
     # ------------------------------------------------------------------
     # Public API
@@ -84,6 +91,9 @@ class StateReconciliationEngine:
         detected_objs  = enriched.all_objects
         world_objects  = self._load_present_world_objects()
 
+        # Step 1: Predict kinematic positions for all active trackers
+        self._kalman_tracker.predict_all()
+
         logger.info(
             "Frame %d reconciliation: %d detected vs %d in world model",
             frame_id, len(detected_objs), len(world_objects),
@@ -100,12 +110,24 @@ class StateReconciliationEngine:
         attribute_changes: List[AttributeChange]            = []
 
         for detected, world_obj in matches:
+            # The detection is this world object now: carry its stable id so the
+            # observation log links back to the tracked object.
+            detected.id = world_obj.object_id
+
+            # Update kinematics and appearance
+            if detected.bbox:
+                vel = self._kalman_tracker.update_tracker(world_obj.object_id, detected.bbox)
+                detected.velocity = vel
+                world_obj.velocity = vel
+                world_obj.bbox = detected.bbox
+            if detected.embedding:
+                world_obj.embedding = detected.embedding
+
             classification = self._classify_match(detected, world_obj, frame_id)
             if classification == "confirmed":
                 confirmed.append(world_obj)
             elif classification == "moved":
                 moved.append((world_obj, detected.location or "unknown"))
-                # Also check if attributes changed
                 attr_changes = self._detect_attribute_changes(detected, world_obj, frame_id)
                 attribute_changes.extend(attr_changes)
             else:  # attribute_changed
@@ -122,8 +144,12 @@ class StateReconciliationEngine:
         # Relationship changes
         rel_changes = self._reconcile_relationships(enriched, world_objects, frame_id)
 
-        # Assign stable IDs to new objects
+        # Assign stable IDs to new objects and initialize trackers
         self._assign_stable_ids(new_detected, frame_id)
+        for new_obj in new_detected:
+            if new_obj.bbox:
+                vel = self._kalman_tracker.update_tracker(new_obj.id, new_obj.bbox)
+                new_obj.velocity = vel
 
         delta = ReconciliationDelta(
             frame_id=frame_id,
@@ -139,7 +165,7 @@ class StateReconciliationEngine:
         return delta
 
     # ------------------------------------------------------------------
-    # Object Matching (3-tier strategy)
+    # Object Matching (3-tier strategy + Re-ID + Kalman)
     # ------------------------------------------------------------------
 
     def _match_objects(
@@ -151,13 +177,7 @@ class StateReconciliationEngine:
         List[DetectedObject],                       # unmatched detected (new)
         Set[str],                                   # unmatched world obj IDs (disappeared)
     ]:
-        """
-        Match detected objects to world objects using 3-tier strategy.
-
-        Returns:
-            (matches, new_objects, disappeared_ids)
-        """
-        matched_pairs:    List[Tuple[DetectedObject, WorldObject]] = []
+        matched_pairs:      List[Tuple[DetectedObject, WorldObject]] = []
         unmatched_detected: List[DetectedObject] = list(detected)
         unmatched_world_ids: Set[str] = {obj.object_id for obj in world_objs}
 
@@ -170,8 +190,6 @@ class StateReconciliationEngine:
         for det_obj in detected:
             cls_key = det_obj.class_name.lower()
             candidates = world_by_class.get(cls_key, [])
-
-            # Filter to only unmatched world objects
             candidates = [c for c in candidates if c.object_id in unmatched_world_ids]
 
             best_match = self._find_best_match(det_obj, candidates)
@@ -198,10 +216,6 @@ class StateReconciliationEngine:
         detected: DetectedObject,
         candidates: List[WorldObject],
     ) -> Optional[WorldObject]:
-        """
-        Tier 1: exact location match.
-        Tier 2: IoU bounding box overlap.
-        """
         if not candidates:
             return None
 
@@ -214,26 +228,40 @@ class StateReconciliationEngine:
                 ):
                     return wobj
 
-        # Tier 2: IoU match (if both have bounding boxes)
+        # Tier 2: IoU match (with Kalman predicted position fusion)
         if detected.bbox is not None:
             best_iou   = 0.0
             best_match = None
             for wobj in candidates:
-                if wobj.bbox is not None:
-                    iou = detected.bbox.iou(wobj.bbox)
+                # Compare against both current bbox and Kalman predicted box
+                pred_bbox = self._kalman_tracker.get_predicted_bbox(wobj.object_id)
+                target_bbox = pred_bbox or wobj.bbox
+                if target_bbox is not None:
+                    iou = detected.bbox.iou(target_bbox)
                     if iou > best_iou and iou >= self._iou_threshold:
                         best_iou   = iou
                         best_match = wobj
             if best_match is not None:
                 return best_match
 
+        # Tier 2.5: Re-ID Visual Appearance Embedding Cosine Similarity
+        if detected.embedding is not None:
+            best_sim   = 0.0
+            best_match = None
+            for wobj in candidates:
+                if wobj.embedding is not None:
+                    sim = cosine_similarity(detected.embedding, wobj.embedding)
+                    if sim > best_sim and sim >= self._reid_threshold:
+                        best_sim   = sim
+                        best_match = wobj
+            if best_match is not None:
+                return best_match
+
         # Tier 1.5: Location substring match (e.g. "on desk" ≈ "desk")
         if detected.location and len(candidates) == 1:
-            # Only one candidate of this class — likely the same object
             return candidates[0]
 
         # Tier 1.6: If no location on detected but candidates exist, match first
-        # This prevents creating duplicates when VLM drops location info
         if not detected.location and candidates:
             return candidates[0]
 
@@ -335,8 +363,8 @@ class StateReconciliationEngine:
             subj_id = world_class_map.get(det_rel.subject.lower())
             obj_id  = world_class_map.get(det_rel.object.lower())
 
-            if not subj_id or not obj_id:
-                continue  # can't resolve IDs — skip
+            if not subj_id or not obj_id or subj_id == obj_id:
+                continue  # can't resolve IDs, or two same-class objects collapsed to one
 
             existing_rels = self._db.relationships.get_for_subject(subj_id)
             existing_pred = {r["predicate"]: r for r in existing_rels}

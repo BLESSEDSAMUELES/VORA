@@ -2,7 +2,7 @@ import os
 from typing import Optional
 from pathlib import Path
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class AppConfig(BaseSettings):
     # App Information
@@ -12,8 +12,18 @@ class AppConfig(BaseSettings):
     # API Settings
     api_host: str = "127.0.0.1"
     api_port: int = 8000
+    # Comma-separated allowed origins for CORS ("*" = any). Only needed when the
+    # web UI is hosted on a different origin than the API.
+    cors_origins: str = "*"
+    max_upload_mb: int = 1024
     ollama_host: str = "http://localhost:11434"
     ollama_base_url: str = "http://localhost:11434/api"
+
+    # Master switch for Ollama. Default False = YOLO + regex only, no
+    # Ollama/VLM/LLM calls at all (room is inferred heuristically, queries use
+    # regex intent matching). Set VWM_USE_VLM=true in .env to re-enable
+    # Moondream/LLaVA scene calls and the Gemma2 query fallback.
+    use_vlm: bool = False
 
     # Vision VLM
     vision_model: str = "moondream"     # Primary VLM for scene analysis
@@ -40,6 +50,7 @@ class AppConfig(BaseSettings):
     frame_resize_width: int = 640
     frame_resize_height: int = 480
     frames_dir: Path = Path("data/frames")
+    videos_dir: Path = Path("data/videos")
 
     # Belief & Reconciler
     initial_confidence_scale: float = 0.95   # Start very high — VLM explicitly named it
@@ -55,9 +66,12 @@ class AppConfig(BaseSettings):
     bbox_iou_threshold: float = 0.40         # IoU >= this -> same object
     label_similarity_threshold: float = 0.75 # fuzzy text sim (rapidfuzz)
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="VWM_",
+        extra="ignore",
+    )
 
 # Global config singleton
 _config_instance: Optional[AppConfig] = None

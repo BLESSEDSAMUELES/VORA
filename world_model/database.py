@@ -169,6 +169,22 @@ CREATE TABLE IF NOT EXISTS attributes (
 );
 
 -- -----------------------------------------------------------------------
+-- actions: Human-Object Interactions (HOI) & spatiotemporal events
+-- -----------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS actions (
+    action_id    TEXT PRIMARY KEY,
+    frame_id     INTEGER NOT NULL REFERENCES frames(frame_id),
+    timestamp_s  REAL NOT NULL,
+    actor_id     TEXT NOT NULL REFERENCES objects(object_id),
+    actor_label  TEXT NOT NULL,
+    verb         TEXT NOT NULL,
+    target_id    TEXT NOT NULL REFERENCES objects(object_id),
+    target_label TEXT NOT NULL,
+    confidence   REAL DEFAULT 0.8,
+    details      TEXT DEFAULT '{}'
+);
+
+-- -----------------------------------------------------------------------
 -- Indexes for query performance
 -- -----------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_objects_class      ON objects(class);
@@ -183,6 +199,10 @@ CREATE INDEX IF NOT EXISTS idx_history_change     ON history(change_type);
 CREATE INDEX IF NOT EXISTS idx_beliefs_confidence ON beliefs(confidence);
 CREATE INDEX IF NOT EXISTS idx_observations_frame ON observations(frame_id);
 CREATE INDEX IF NOT EXISTS idx_attributes_object  ON attributes(object_id);
+CREATE INDEX IF NOT EXISTS idx_actions_frame      ON actions(frame_id);
+CREATE INDEX IF NOT EXISTS idx_actions_actor      ON actions(actor_id);
+CREATE INDEX IF NOT EXISTS idx_actions_target     ON actions(target_id);
+CREATE INDEX IF NOT EXISTS idx_actions_verb       ON actions(verb);
 """
 
 
@@ -834,6 +854,86 @@ class WorldStateRepository:
 
 
 # ---------------------------------------------------------------------------
+# Repository: Actions (HOI & Kinematics)
+# ---------------------------------------------------------------------------
+
+class ActionRepository:
+    """Stores and queries Human-Object Interactions and kinematic events."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self._db = db
+
+    def insert(
+        self,
+        frame_id: int,
+        timestamp_s: float,
+        actor_id: str,
+        actor_label: str,
+        verb: str,
+        target_id: str,
+        target_label: str,
+        confidence: float = 0.8,
+        details: Optional[dict] = None,
+        action_id: Optional[str] = None,
+    ) -> str:
+        aid = action_id or _new_id()
+        det_json = _json_dumps(details or {})
+        with self._db._sync_connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO actions
+                    (action_id, frame_id, timestamp_s, actor_id, actor_label,
+                     verb, target_id, target_label, confidence, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (aid, frame_id, timestamp_s, actor_id, actor_label,
+                 verb, target_id, target_label, confidence, det_json),
+            )
+            conn.commit()
+        return aid
+
+    def get_for_target(self, target_id: str) -> List[dict]:
+        with self._db._sync_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions WHERE target_id=? ORDER BY frame_id ASC",
+                (target_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_for_actor(self, actor_id: str) -> List[dict]:
+        with self._db._sync_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions WHERE actor_id=? ORDER BY frame_id ASC",
+                (actor_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_for_frame(self, frame_id: int) -> List[dict]:
+        with self._db._sync_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions WHERE frame_id=? ORDER BY timestamp_s ASC",
+                (frame_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def find_by_verb(self, verb: str) -> List[dict]:
+        with self._db._sync_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions WHERE verb=? ORDER BY frame_id ASC",
+                (verb,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_all(self, limit: int = 100) -> List[dict]:
+        with self._db._sync_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions ORDER BY frame_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
 # Facade: all repositories in one place (dependency injection target)
 # ---------------------------------------------------------------------------
 
@@ -858,10 +958,26 @@ class WorldModelDB:
         self.beliefs      = BeliefRepository(self._manager)
         self.history      = HistoryRepository(self._manager)
         self.world_state  = WorldStateRepository(self._manager)
+        self.actions      = ActionRepository(self._manager)
 
     def initialize(self) -> None:
         """Bootstrap: create all tables and indexes."""
         self._manager.initialize()
+
+    def reset(self) -> None:
+        """Delete every row from every table (keeps the schema). Starts a fresh world model."""
+        self._manager.initialize()
+        with self._manager._sync_connection() as conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            tables = [
+                r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            for t in tables:
+                conn.execute(f'DELETE FROM "{t}"')
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
 
     def get_manager(self) -> DatabaseManager:
         return self._manager
