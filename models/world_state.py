@@ -37,6 +37,8 @@ class RelationshipChange(BaseModel):
     old_object_id: Optional[str]
     new_object_id: str
     confidence:    float
+    old_predicate: Optional[str] = None   # previous relation for this pair, if any
+    is_change:     bool = True            # False = same relation re-confirmed (no history entry)
 
 
 class ReconciliationDelta(BaseModel):
@@ -56,13 +58,15 @@ class ReconciliationDelta(BaseModel):
     disappeared_objects:   List[WorldObject]              = Field(default_factory=list)
     attribute_changes:     List[AttributeChange]          = Field(default_factory=list)
     relationship_changes:  List[RelationshipChange]       = Field(default_factory=list)
+    relationships_ended:   List[str]                      = Field(default_factory=list)  # rel_ids no longer true
 
     @property
     def has_changes(self) -> bool:
         return bool(
             self.new_objects or self.moved_objects or
             self.disappeared_objects or self.attribute_changes or
-            self.relationship_changes
+            any(r.is_change for r in self.relationship_changes) or
+            self.relationships_ended
         )
 
     def summary(self) -> str:

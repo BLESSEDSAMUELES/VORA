@@ -28,6 +28,21 @@ export const PREDICATES = {
 }
 export const predicate = (p) => PREDICATES[p] || p.replaceAll('_', ' ')
 
+const INVERSE = {
+  left_of: 'right_of', right_of: 'left_of', above: 'below', below: 'above',
+  on: 'under', under: 'on', in_front_of: 'behind', behind: 'in_front_of',
+  near: 'near', next_to: 'next_to', inside: 'contains', contains: 'inside',
+}
+
+/** Phrase a relationship with `selfId` as the subject when possible. */
+export function relationFrom(selfId, r, names) {
+  const name = (id) => names[id] || id
+  if (r.object_id === selfId && INVERSE[r.predicate]) {
+    return `${name(selfId)} ${predicate(INVERSE[r.predicate])} ${name(r.subject_id)}`
+  }
+  return `${name(r.subject_id)} ${predicate(r.predicate)} ${name(r.object_id)}`
+}
+
 const STATUS_WORDS = new Set(['present', 'absent', 'uncertain', 'unknown', 'gone'])
 const place = (v) => (v && !STATUS_WORDS.has(String(v).toLowerCase()) ? v : '')
 

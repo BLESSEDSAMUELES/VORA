@@ -191,32 +191,32 @@ class SceneUnderstanding:
         if abs_dy > abs_dx:
             if dy < 0 and abs(a.bbox.y2 - b.bbox.y1) < 50:
                 return DetectedRelationship(
-                    subject=a.class_name,
+                    subject=a.class_name, subject_ref=a.id,
                     predicate="on",
-                    object=b.class_name,
+                    object=b.class_name, object_ref=b.id,
                     confidence=0.6,
                 )
             elif dy > 0:
                 return DetectedRelationship(
-                    subject=a.class_name,
+                    subject=a.class_name, subject_ref=a.id,
                     predicate="above" if dy < -30 else "near",
-                    object=b.class_name,
+                    object=b.class_name, object_ref=b.id,
                     confidence=0.5,
                 )
         else:
             # Horizontal relationship
             if dx < 0:
                 return DetectedRelationship(
-                    subject=a.class_name,
+                    subject=a.class_name, subject_ref=a.id,
                     predicate="left_of",
-                    object=b.class_name,
+                    object=b.class_name, object_ref=b.id,
                     confidence=0.6,
                 )
             else:
                 return DetectedRelationship(
-                    subject=a.class_name,
+                    subject=a.class_name, subject_ref=a.id,
                     predicate="right_of",
-                    object=b.class_name,
+                    object=b.class_name, object_ref=b.id,
                     confidence=0.6,
                 )
 

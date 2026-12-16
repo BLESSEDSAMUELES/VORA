@@ -40,6 +40,10 @@ class DetectedRelationship(BaseModel):
     predicate: str
     object:    str
     confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    # Ids of the exact detections involved (when known), so two objects of the
+    # same class (two chairs) are never confused. Resolved to world ids later.
+    subject_ref: Optional[str] = None
+    object_ref:  Optional[str] = None
 
 
 class Relationship(BaseModel):

@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS objects (
 
 -- -----------------------------------------------------------------------
 -- relationships: current relationships (non-duplicating)
--- ONE predicate per (subject, predicate) pair
+-- ONE current relation per object pair (stored in canonical order)
 -- -----------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS relationships (
     rel_id       TEXT PRIMARY KEY,
@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS relationships (
     first_seen   INTEGER NOT NULL,
     last_seen    INTEGER NOT NULL,
     last_updated INTEGER NOT NULL,
-    UNIQUE(subject_id, predicate)
+    UNIQUE(subject_id, object_id)
 );
 
 -- -----------------------------------------------------------------------
@@ -230,9 +230,26 @@ class DatabaseManager:
     def initialize(self) -> None:
         """Create all tables + indexes. Idempotent (safe to call multiple times)."""
         with self._sync_connection() as conn:
+            self._migrate_relationships(conn)
             conn.executescript(SCHEMA_SQL)
             conn.commit()
         logger.info("Database initialized at %s", self._db_path)
+
+    @staticmethod
+    def _migrate_relationships(conn: sqlite3.Connection) -> None:
+        """
+        Older databases keyed relationships by (subject, predicate), which let
+        contradictory rows pile up. Rebuild the table keyed by object pair; the
+        old rows can't be trusted, so they are dropped and rebuilt as frames
+        are processed.
+        """
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='relationships'"
+        ).fetchone()
+        if row and "UNIQUE(subject_id, predicate)" in (row[0] or ""):
+            logger.info("Migrating relationships table to one row per object pair")
+            conn.execute("DROP TABLE relationships")
+            conn.commit()
 
     # ------------------------------------------------------------------
     # Sync context manager (tests / migrations)
@@ -542,10 +559,11 @@ class RelationshipRepository:
         frame_id: int,
         confidence: float = 0.5,
     ) -> str:
+        """Set the current relation for the (subject, object) pair."""
         with self._db._sync_connection() as conn:
             existing = conn.execute(
-                "SELECT rel_id, first_seen FROM relationships WHERE subject_id=? AND predicate=?",
-                (subject_id, predicate),
+                "SELECT rel_id FROM relationships WHERE subject_id=? AND object_id=?",
+                (subject_id, object_id),
             ).fetchone()
 
             if existing:
@@ -553,11 +571,11 @@ class RelationshipRepository:
                 conn.execute(
                     """
                     UPDATE relationships SET
-                        object_id=?, confidence=?, status='active',
+                        predicate=?, confidence=?, status='active',
                         last_seen=?, last_updated=?
                     WHERE rel_id=?
                     """,
-                    (object_id, confidence, frame_id, frame_id, rel_id),
+                    (predicate, confidence, frame_id, frame_id, rel_id),
                 )
             else:
                 rel_id = _new_id()

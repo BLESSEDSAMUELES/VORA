@@ -102,17 +102,17 @@ class Spatial3DReasoningEngine:
             if dz < 0:
                 # A is significantly closer to camera than B
                 return DetectedRelationship(
-                    subject=obj_a.class_name,
+                    subject=obj_a.class_name, subject_ref=obj_a.id,
                     predicate="in_front_of",
-                    object=obj_b.class_name,
+                    object=obj_b.class_name, object_ref=obj_b.id,
                     confidence=0.75,
                 )
             else:
                 # A is significantly farther from camera than B
                 return DetectedRelationship(
-                    subject=obj_a.class_name,
+                    subject=obj_a.class_name, subject_ref=obj_a.id,
                     predicate="behind",
-                    object=obj_b.class_name,
+                    object=obj_b.class_name, object_ref=obj_b.id,
                     confidence=0.75,
                 )
 
@@ -127,9 +127,9 @@ class Spatial3DReasoningEngine:
             vertical_contact = abs(box_a.y2 - box_b.y1) <= 50 and dy < 0
             if vertical_contact and h_overlap > min(box_a.width, box_b.width) * 0.3:
                 return DetectedRelationship(
-                    subject=obj_a.class_name,
+                    subject=obj_a.class_name, subject_ref=obj_a.id,
                     predicate="on",
-                    object=obj_b.class_name,
+                    object=obj_b.class_name, object_ref=obj_b.id,
                     confidence=0.85,
                 )
 
@@ -137,9 +137,9 @@ class Spatial3DReasoningEngine:
             vertical_contact_rev = abs(box_b.y2 - box_a.y1) <= 50 and dy > 0
             if vertical_contact_rev and h_overlap > min(box_a.width, box_b.width) * 0.3:
                 return DetectedRelationship(
-                    subject=obj_b.class_name,
+                    subject=obj_b.class_name, subject_ref=obj_b.id,
                     predicate="on",
-                    object=obj_a.class_name,
+                    object=obj_a.class_name, object_ref=obj_a.id,
                     confidence=0.85,
                 )
 
@@ -150,17 +150,17 @@ class Spatial3DReasoningEngine:
             if (box_a.x1 >= box_b.x1 - 10 and box_a.x2 <= box_b.x2 + 10 and
                 box_a.y1 >= box_b.y1 - 10 and box_a.y2 <= box_b.y2 + 10):
                 return DetectedRelationship(
-                    subject=obj_a.class_name,
+                    subject=obj_a.class_name, subject_ref=obj_a.id,
                     predicate="inside",
-                    object=obj_b.class_name,
+                    object=obj_b.class_name, object_ref=obj_b.id,
                     confidence=0.80,
                 )
             if (box_b.x1 >= box_a.x1 - 10 and box_b.x2 <= box_a.x2 + 10 and
                 box_b.y1 >= box_a.y1 - 10 and box_b.y2 <= box_a.y2 + 10):
                 return DetectedRelationship(
-                    subject=obj_b.class_name,
+                    subject=obj_b.class_name, subject_ref=obj_b.id,
                     predicate="inside",
-                    object=obj_a.class_name,
+                    object=obj_a.class_name, object_ref=obj_a.id,
                     confidence=0.80,
                 )
 
@@ -170,9 +170,9 @@ class Spatial3DReasoningEngine:
         if abs(dx) > abs(dy):
             predicate = "left_of" if dx < 0 else "right_of"
             return DetectedRelationship(
-                subject=obj_a.class_name,
+                subject=obj_a.class_name, subject_ref=obj_a.id,
                 predicate=predicate,
-                object=obj_b.class_name,
+                object=obj_b.class_name, object_ref=obj_b.id,
                 confidence=0.65,
             )
 
@@ -182,9 +182,9 @@ class Spatial3DReasoningEngine:
         dist_3d = np.sqrt(dx**2 + dy**2 + (dz * 400)**2)
         if dist_3d < 250:
             return DetectedRelationship(
-                subject=obj_a.class_name,
+                subject=obj_a.class_name, subject_ref=obj_a.id,
                 predicate="near",
-                object=obj_b.class_name,
+                object=obj_b.class_name, object_ref=obj_b.id,
                 confidence=0.60,
             )
 

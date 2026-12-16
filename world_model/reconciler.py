@@ -109,9 +109,11 @@ class StateReconciliationEngine:
         moved:             List[Tuple[WorldObject, str]]    = []
         attribute_changes: List[AttributeChange]            = []
 
+        id_map: Dict[str, str] = {}   # detection id (as seen by relationships) -> world id
         for detected, world_obj in matches:
             # The detection is this world object now: carry its stable id so the
-            # observation log links back to the tracked object.
+            # observation log and relationships link back to the tracked object.
+            id_map[detected.id] = world_obj.object_id
             detected.id = world_obj.object_id
 
             # Update kinematics and appearance
@@ -141,11 +143,16 @@ class StateReconciliationEngine:
             if world_obj.object_id in disappeared_ids
         ]
 
-        # Relationship changes
-        rel_changes = self._reconcile_relationships(enriched, world_objects, frame_id)
-
         # Assign stable IDs to new objects and initialize trackers
+        provisional_ids = [o.id for o in new_detected]
         self._assign_stable_ids(new_detected, frame_id)
+        for old_id, obj in zip(provisional_ids, new_detected):
+            id_map[old_id] = obj.id
+
+        # Relationship changes (needs final ids for every detection)
+        rel_changes, rels_ended = self._reconcile_relationships(
+            enriched, id_map, disappeared_ids, frame_id,
+        )
         for new_obj in new_detected:
             if new_obj.bbox:
                 vel = self._kalman_tracker.update_tracker(new_obj.id, new_obj.bbox)
@@ -159,6 +166,7 @@ class StateReconciliationEngine:
             disappeared_objects=disappeared,
             attribute_changes=attribute_changes,
             relationship_changes=rel_changes,
+            relationships_ended=rels_ended,
         )
 
         logger.info("Reconciliation result: %s", delta.summary())
@@ -347,50 +355,88 @@ class StateReconciliationEngine:
     # Relationship Reconciliation
     # ------------------------------------------------------------------
 
+    # Inverse predicates, used to store each pair in one canonical direction so
+    # "A left_of B" and "B right_of A" are the same fact, never two rows.
+    _INVERSE = {
+        "left_of": "right_of", "right_of": "left_of",
+        "above": "below", "below": "above",
+        "on": "under", "under": "on",
+        "in_front_of": "behind", "behind": "in_front_of",
+        "near": "near", "next_to": "next_to",
+    }
+
     def _reconcile_relationships(
         self,
         enriched: EnrichedScene,
-        world_objects: List[WorldObject],
+        id_map: Dict[str, str],
+        disappeared_ids: Set[str],
         frame_id: int,
-    ) -> List[RelationshipChange]:
-        """Compare current frame's relationships against world model relationships."""
-        changes: List[RelationshipChange] = []
-        world_class_map: Dict[str, str] = {
-            obj.class_name.lower(): obj.object_id for obj in world_objects
-        }
+    ) -> Tuple[List[RelationshipChange], List[str]]:
+        """
+        Turn this frame's relationships into world-model updates.
 
+        Relationships describe the scene as it is now, one per object pair:
+          - each detected relation is resolved to the exact tracked objects
+            (by detection id; by class only if that class is unambiguous),
+          - a pair whose relation changed is updated, not duplicated,
+          - a stored relation is ended when both objects are in view and it no
+            longer holds, or when either object is in view/left but the pair
+            wasn't re-observed this frame.
+
+        Returns:
+            (changes to upsert, rel_ids to end)
+        """
+        seen_ids: Set[str] = set(id_map.values())
+
+        # Class-name fallback (e.g. VLM-parsed relations): only if exactly one
+        # object of that class is in view this frame.
+        by_class: Dict[str, List[str]] = {}
+        for obj in enriched.all_objects:
+            by_class.setdefault(obj.class_name.lower(), []).append(obj.id)
+
+        def resolve(ref: Optional[str], cls: str) -> Optional[str]:
+            if ref and ref in id_map:
+                return id_map[ref]
+            candidates = by_class.get(cls.lower(), [])
+            return candidates[0] if len(candidates) == 1 else None
+
+        current: Dict[Tuple[str, str], Tuple[str, float]] = {}
         for det_rel in enriched.all_relationships:
-            subj_id = world_class_map.get(det_rel.subject.lower())
-            obj_id  = world_class_map.get(det_rel.object.lower())
+            s = resolve(det_rel.subject_ref, det_rel.subject)
+            o = resolve(det_rel.object_ref, det_rel.object)
+            if not s or not o or s == o:
+                continue
+            pred = det_rel.predicate
+            if s > o and pred in self._INVERSE:
+                s, o, pred = o, s, self._INVERSE[pred]
+            key = (s, o)
+            if key not in current or det_rel.confidence > current[key][1]:
+                current[key] = (pred, det_rel.confidence)
 
-            if not subj_id or not obj_id or subj_id == obj_id:
-                continue  # can't resolve IDs, or two same-class objects collapsed to one
+        existing: Dict[Tuple[str, str], dict] = {}
+        for row in self._db.relationships.list_active():
+            existing[(row["subject_id"], row["object_id"])] = row
 
-            existing_rels = self._db.relationships.get_for_subject(subj_id)
-            existing_pred = {r["predicate"]: r for r in existing_rels}
+        changes: List[RelationshipChange] = []
+        for (s, o), (pred, conf) in current.items():
+            old = existing.get((s, o))
+            changes.append(RelationshipChange(
+                subject_id=s,
+                predicate=pred,
+                old_object_id=o if old else None,
+                new_object_id=o,
+                confidence=conf,
+                old_predicate=old["predicate"] if old else None,
+                is_change=not old or old["predicate"] != pred,
+            ))
 
-            if det_rel.predicate in existing_pred:
-                existing = existing_pred[det_rel.predicate]
-                if existing["object_id"] != obj_id:
-                    # Relationship target changed
-                    changes.append(RelationshipChange(
-                        subject_id=subj_id,
-                        predicate=det_rel.predicate,
-                        old_object_id=existing["object_id"],
-                        new_object_id=obj_id,
-                        confidence=det_rel.confidence,
-                    ))
-            else:
-                # New relationship
-                changes.append(RelationshipChange(
-                    subject_id=subj_id,
-                    predicate=det_rel.predicate,
-                    old_object_id=None,
-                    new_object_id=obj_id,
-                    confidence=det_rel.confidence,
-                ))
-
-        return changes
+        touched = seen_ids | set(disappeared_ids)
+        ended = [
+            row["rel_id"]
+            for key, row in existing.items()
+            if key not in current and (key[0] in touched or key[1] in touched)
+        ]
+        return changes, ended
 
     # ------------------------------------------------------------------
     # Helpers

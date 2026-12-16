@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import { api } from '../api'
-import { describeChange, pct, predicate } from '../util'
+import { describeChange, pct, relationFrom } from '../util'
 
 function ConfidenceBar({ value, gone }) {
   return (
@@ -48,9 +48,7 @@ function ObjectDetail({ obj, names, relationships, onBack }) {
             <h4 className="mb-1.5 font-medium">Relative to other objects</h4>
             <ul className="space-y-1">
               {rels.map((r) => (
-                <li key={r.rel_id}>
-                  {names[r.subject_id] || r.subject_id} {predicate(r.predicate)} {names[r.object_id] || r.object_id}
-                </li>
+                <li key={r.rel_id}>{relationFrom(obj.object_id, r, names)}</li>
               ))}
             </ul>
           </section>

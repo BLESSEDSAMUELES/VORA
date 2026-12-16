@@ -274,6 +274,12 @@ class WorldModelUpdater:
             except Exception as e:
                 logger.error("Failed to update relationship: %s", e)
 
+        for rel_id in delta.relationships_ended:
+            try:
+                self._db.relationships.deactivate(rel_id, frame_id)
+            except Exception as e:
+                logger.error("Failed to end relationship %s: %s", rel_id, e)
+
     # ------------------------------------------------------------------
     # History
     # ------------------------------------------------------------------
@@ -321,12 +327,14 @@ class WorldModelUpdater:
             )
 
         for rel_change in delta.relationship_changes:
+            if not rel_change.is_change:
+                continue   # same relation re-confirmed: not a change
             self._db.history.record(
                 frame_id=frame_id,
                 change_type="relationship_changed",
                 object_id=rel_change.subject_id,
                 field_name=rel_change.predicate,
-                old_value=rel_change.old_object_id,
+                old_value=rel_change.old_predicate,
                 new_value=rel_change.new_object_id,
             )
 
