@@ -350,6 +350,23 @@ YOLOv8 weights (`yolov8n.pt`) download on first start.
 To use it from other devices on your network, set `VWM_API_HOST=0.0.0.0`. Browsers only allow camera access
 on `https://` or `localhost`, so for live camera from another device put VORA behind an HTTPS reverse proxy.
 
+### Run with Docker
+```bash
+docker build -t vora .
+docker run -p 8000:8000 -v vora-data:/var/data vora
+```
+The image builds the web app, installs CPU-only PyTorch and downloads the YOLO weights at build time.
+Data (database, frames, uploaded videos) lives in `/var/data`; mount a volume there to keep it.
+
+### Deploy to Render
+The repo includes a Render Blueprint (`render.yaml`): a Docker web service with a 5 GB disk at `/var/data`.
+1. In the Render dashboard choose **New > Blueprint** and connect this GitHub repository.
+2. Review the service and apply. The first build takes about 10 minutes.
+3. Open the `onrender.com` URL Render shows. It is HTTPS, so the live camera works.
+
+It uses the **Standard** plan (2 GB memory): the server peaks around 750 MB of memory, so the 512 MB plans run out,
+and a persistent disk needs a paid plan anyway. Change `plan` in `render.yaml` if you need something else.
+
 ### Optional: vision-language models via Ollama
 Set `VWM_USE_VLM=true` in `.env`, make sure Ollama is running, then pull the models:
 ```bash

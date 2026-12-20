@@ -1,0 +1,26 @@
+# Runtime dependencies for the VORA server (web app + API), used by the Dockerfile.
+# requirements.txt also lists the Streamlit dashboard, tests and dev tools.
+# PyTorch is installed separately in the Dockerfile from the CPU-only index.
+
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+opencv-python>=4.8.0
+Pillow>=10.0.0
+ultralytics>=8.0.0
+ollama>=0.3.0                   # only used when VWM_USE_VLM=true
+
+aiosqlite>=0.20.0
+
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9
+
+networkx>=3.3
+matplotlib>=3.8.0
+pyvis>=0.3.2
+
+numpy>=1.26.0
+python-dateutil>=2.9.0
+rapidfuzz>=3.6.0

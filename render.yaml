@@ -1,0 +1,21 @@
+# Render Blueprint for VORA: https://render.com/docs/blueprint-spec
+# In Render: New > Blueprint, pick this repository, and apply.
+services:
+  - type: web
+    name: vora
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # The server peaks around 750 MB (measured); the 512 MB plans (Free, Starter)
+    # run out. Standard has 2 GB. A persistent disk also needs a paid plan.
+    plan: standard
+    healthCheckPath: /api/system/health
+    envVars:
+      - key: VWM_USE_VLM
+        value: "false"
+      - key: VWM_MAX_UPLOAD_MB
+        value: "500"
+    # Keeps the world model, frames and uploaded videos across deploys/restarts.
+    disk:
+      name: vora-data
+      mountPath: /var/data
+      sizeGB: 5
