@@ -34,3 +34,4 @@ check_*.py
 fix_db.py
 export_json.py
 *.pt
+*.onnx

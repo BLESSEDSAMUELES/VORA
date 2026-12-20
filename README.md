@@ -355,25 +355,20 @@ on `https://` or `localhost`, so for live camera from another device put VORA be
 docker build -t vora .
 docker run -p 8000:8000 -v vora-data:/var/data vora
 ```
-The image builds the web app, installs CPU-only PyTorch and downloads the YOLO weights at build time.
+The image builds the web app and converts YOLOv8n to ONNX in a build stage. The server runs that model
+on OpenCV, without PyTorch, and peaks around 340 MB of memory.
 Data (database, frames, uploaded videos) lives in `/var/data`; mount a volume there to keep it.
 
-### Deploy for free: Hugging Face Spaces
-A free CPU Space (2 vCPU, 16 GB memory) runs the Docker image with HTTPS, so the live camera works.
-```bash
-hf auth login                      # once, with a token that has write access
-sh deploy/huggingface/deploy.sh    # creates <your-username>/vora and uploads the last commit
-```
-Set `PRIVATE=1` to make the Space private, or `SPACE=<user>/<name>` to choose its name.
-The first build takes about 10 minutes; follow it on the Space page.
+### Deploy for free: Render
+`render.yaml` is a Render Blueprint for a free Docker web service with HTTPS (so the live camera works).
+1. In the [Render dashboard](https://dashboard.render.com/blueprints) choose **New Blueprint Instance**.
+2. Connect GitHub and pick this repository, then apply. The first build takes about 10 minutes.
 
-Free Spaces have no persistent storage: uploaded videos and the world model are cleared when the Space
-restarts (after a redeploy, or after it sleeps from about two days without visitors).
+On the free plan the service sleeps after 15 minutes without visitors and takes about a minute to wake.
+It has no disk, so the world model and uploaded videos reset whenever it restarts. To keep data, switch
+to a paid plan and add the disk shown in `render.yaml`.
 
-### Deploy to Render (paid)
-`render.yaml` is a Render Blueprint: a Docker web service on the **Standard** plan with a 5 GB disk at
-`/var/data`, so data survives restarts. In the Render dashboard choose **New > Blueprint** and connect this
-repository. Render's free plan won't work: it has 512 MB of memory, and the server peaks around 750 MB.
+Running locally keeps the full PyTorch path: when no `yolov8n.onnx` is present, the detector uses Ultralytics.
 
 ### Optional: vision-language models via Ollama
 Set `VWM_USE_VLM=true` in `.env`, make sure Ollama is running, then pull the models:

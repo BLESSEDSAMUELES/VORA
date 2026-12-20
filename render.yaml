@@ -5,17 +5,16 @@ services:
     name: vora
     runtime: docker
     dockerfilePath: ./Dockerfile
-    # The server peaks around 750 MB (measured); the 512 MB plans (Free, Starter)
-    # run out. Standard has 2 GB. A persistent disk also needs a paid plan.
-    plan: standard
+    # Free: 512 MB memory, and the server peaks around 340 MB (measured; YOLO runs
+    # as ONNX on OpenCV, without PyTorch). It sleeps after 15 minutes without visitors
+    # and wakes on the next visit (about a minute). Free services have no disk, so the
+    # world model and uploads reset on each restart. For a disk, switch to a paid plan
+    # and add:
+    #   disk: { name: vora-data, mountPath: /var/data, sizeGB: 5 }
+    plan: free
     healthCheckPath: /api/system/health
     envVars:
       - key: VWM_USE_VLM
         value: "false"
       - key: VWM_MAX_UPLOAD_MB
-        value: "500"
-    # Keeps the world model, frames and uploaded videos across deploys/restarts.
-    disk:
-      name: vora-data
-      mountPath: /var/data
-      sizeGB: 5
+        value: "200"

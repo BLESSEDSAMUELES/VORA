@@ -1,3 +1,2 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
-deploy/**/*.sh text eol=lf

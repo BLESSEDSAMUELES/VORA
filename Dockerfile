@@ -8,16 +8,30 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# ---- 2. Server -----------------------------------------------------------------
+# ---- 2. Model export -------------------------------------------------------------
+# PyTorch is needed only to convert YOLOv8n to ONNX; it never reaches the final image.
+FROM python:3.12-slim AS model
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 YOLO_CONFIG_DIR=/tmp/ultralytics
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision \
+ && pip install ultralytics onnx
+WORKDIR /model
+# dynamic=True: the server feeds rectangular inputs (e.g. 640x480), like Ultralytics does
+RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=640, opset=12, dynamic=True, simplify=False)" \
+ && test -f yolov8n.onnx
+
+# ---- 3. Server -----------------------------------------------------------------
+# YOLO runs on OpenCV's DNN module: no PyTorch, so the server fits in 512 MB.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    TORCH_HOME=/app/.cache/torch \
     MPLCONFIGDIR=/tmp/matplotlib \
-    YOLO_CONFIG_DIR=/tmp/ultralytics
+    VWM_YOLO_ONNX=/app/yolov8n.onnx
 
 # OpenCV runtime libraries
 RUN apt-get update \
@@ -26,19 +40,16 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# CPU-only PyTorch (the default wheels bundle CUDA and are several GB larger)
-RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-
 COPY requirements-server.txt .
 RUN pip install -r requirements-server.txt
 
 COPY . .
 COPY --from=web /web/dist ./frontend/dist
+COPY --from=model /model/yolov8n.onnx ./yolov8n.onnx
 
-# Download model weights now so a fresh instance starts without fetching anything.
-RUN python -c "from vision.cv_detector import CVDetector; from vision.embeddings import AppearanceEmbedder; \
-assert CVDetector().is_available(), 'YOLO failed to load'; AppearanceEmbedder()" \
- && test -f yolov8n.pt
+# Fail the build if the detector can't load the ONNX model.
+RUN python -c "from vision.cv_detector import CVDetector; d = CVDetector(); \
+assert d.backend == 'onnx', 'YOLO ONNX model failed to load'"
 
 RUN useradd --create-home --uid 1000 vora \
  && mkdir -p /var/data \

@@ -20,6 +20,7 @@ WHY THIS EXISTS:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -111,16 +112,30 @@ class CVDetector:
     # Maximum detections per frame (prevents clutter)
     MAX_DETECTIONS = 30
 
+    # Overlap threshold for non-maximum suppression (same as Ultralytics' default)
+    NMS_IOU = 0.7
+
     def __init__(
         self,
         model_name: str = "yolov8n.pt",
         confidence: float = CONFIDENCE_THRESHOLD,
+        onnx_path: Optional[str] = None,
     ) -> None:
         self._model_name = model_name
         self._confidence = confidence
         self._model = None
+        self._net = None            # OpenCV DNN network when using the ONNX backend
+        self._input_size = 640
         self._available = False
-        self._load_model()
+        self.backend = "none"
+
+        # Prefer an exported ONNX model when present: it runs on OpenCV alone,
+        # without PyTorch, which keeps memory low enough for small servers.
+        onnx = Path(onnx_path or os.environ.get("VWM_YOLO_ONNX", Path(model_name).with_suffix(".onnx")))
+        if onnx.is_file():
+            self._load_onnx(onnx)
+        if not self._available:
+            self._load_model()
 
     # ------------------------------------------------------------------
     # Public API
@@ -134,12 +149,14 @@ class CVDetector:
             List of CVDetection objects, sorted by confidence descending.
             Returns empty list if model unavailable or error occurs.
         """
-        if not self._available or self._model is None:
+        if not self._available:
             return []
+        if self._net is not None:
+            return self._detect_onnx(image)
 
         try:
-            # Convert PIL → numpy (RGB)
-            img_np = np.array(image.convert("RGB"))
+            # Ultralytics reads numpy arrays as BGR, so flip PIL's RGB
+            img_np = np.ascontiguousarray(np.array(image.convert("RGB"))[..., ::-1])
             w, h = image.size
 
             results = self._model(
@@ -200,6 +217,7 @@ class CVDetector:
             logger.info("Loading YOLOv8 model: %s (downloads on first run)", self._model_name)
             self._model = YOLO(self._model_name)
             self._available = True
+            self.backend = "ultralytics"
             logger.info("✅ YOLOv8 model ready: %s", self._model_name)
         except ImportError:
             logger.warning(
@@ -210,3 +228,87 @@ class CVDetector:
         except Exception as e:
             logger.error("Failed to load YOLOv8 model '%s': %s", self._model_name, e)
             self._available = False
+
+    # ------------------------------------------------------------------
+    # ONNX backend (OpenCV DNN, no PyTorch)
+    # ------------------------------------------------------------------
+
+    def _load_onnx(self, path: Path) -> None:
+        try:
+            import cv2
+            self._net = cv2.dnn.readNetFromONNX(str(path))   # runs on CPU by default
+            self._available = True
+            self.backend = "onnx"
+            self._model_name = path.name
+            logger.info("✅ YOLOv8 ONNX model ready (OpenCV DNN): %s", path)
+        except Exception as e:
+            logger.error("Failed to load ONNX model '%s': %s", path, e)
+            self._net = None
+
+    def _detect_onnx(self, image: Image.Image) -> List[CVDetection]:
+        """Same pre/post-processing as Ultralytics: letterbox, decode, class-aware NMS."""
+        import cv2
+        try:
+            img = np.array(image.convert("RGB"))
+            h, w = img.shape[:2]
+            size, stride = self._input_size, 32
+
+            # Letterbox like Ultralytics' PyTorch predictor: scale the long side to
+            # `size`, pad only up to a multiple of 32 (e.g. 640x480), grey (114) borders.
+            # Needs a model exported with dynamic=True.
+            r = min(size / w, size / h)
+            nw, nh = round(w * r), round(h * r)
+            dw, dh = (size - nw) % stride / 2, (size - nh) % stride / 2
+            resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR) if (w, h) != (nw, nh) else img
+            top, left = round(dh - 0.1), round(dw - 0.1)
+            canvas = cv2.copyMakeBorder(
+                resized, top, round(dh + 0.1), left, round(dw + 0.1),
+                cv2.BORDER_CONSTANT, value=(114, 114, 114),
+            )
+
+            blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0)   # RGB in, NCHW float out
+            self._net.setInput(blob)
+            out = self._net.forward()            # (1, 4 + classes, anchors)
+            preds = out[0].T                      # (anchors, 4 + classes)
+
+            scores_all = preds[:, 4:]
+            class_ids = scores_all.argmax(axis=1)
+            scores = scores_all[np.arange(len(preds)), class_ids]
+            keep = scores >= self._confidence
+            if not keep.any():
+                logger.info("CVDetector: 0 detections (conf≥%.2f) [onnx]", self._confidence)
+                return []
+            preds, class_ids, scores = preds[keep], class_ids[keep], scores[keep]
+
+            # cx, cy, w, h (letterboxed) -> x1, y1, x2, y2 (original pixels)
+            cx, cy, bw, bh = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3]
+            x1 = np.clip((cx - bw / 2 - left) / r, 0, w)
+            y1 = np.clip((cy - bh / 2 - top) / r, 0, h)
+            x2 = np.clip((cx + bw / 2 - left) / r, 0, w)
+            y2 = np.clip((cy + bh / 2 - top) / r, 0, h)
+
+            boxes_xywh = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
+            idx = cv2.dnn.NMSBoxesBatched(
+                boxes_xywh, scores.tolist(), class_ids.tolist(), self._confidence, self.NMS_IOU,
+            )
+            idx = np.array(idx).flatten() if len(idx) else []
+
+            detections = []
+            for i in idx:
+                cls_id = int(class_ids[i])
+                detections.append(CVDetection(
+                    class_id=cls_id,
+                    class_name=COCO_CLASS_NAMES[cls_id] if cls_id < len(COCO_CLASS_NAMES) else f"class_{cls_id}",
+                    confidence=float(scores[i]),
+                    x1=float(x1[i]), y1=float(y1[i]), x2=float(x2[i]), y2=float(y2[i]),
+                    frame_width=w, frame_height=h,
+                ))
+            detections.sort(key=lambda d: d.confidence, reverse=True)
+            detections = detections[:self.MAX_DETECTIONS]
+            logger.info(
+                "CVDetector: %d detections (conf≥%.2f) [onnx]", len(detections), self._confidence,
+            )
+            return detections
+        except Exception as e:
+            logger.error("CVDetector ONNX detect failed: %s", e)
+            return []
