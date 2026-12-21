@@ -10,9 +10,6 @@ Usage:
 
     # Start API server only (world model already built)
     python app.py --api
-
-    # Start dashboard
-    streamlit run dashboard/dashboard.py
 """
 
 from __future__ import annotations

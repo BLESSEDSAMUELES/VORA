@@ -27,7 +27,6 @@ world_model.json
 
 # Not needed by the server
 VORA
-dashboard
 tests
 scratch_*.py
 check_*.py
@@ -35,3 +34,6 @@ fix_db.py
 export_json.py
 *.pt
 *.onnx
+
+# README images
+docs

@@ -9,7 +9,6 @@ Architecture:
     world_model/    → Reconciliation, belief management, DB, queries
     models/         → Pydantic data models
     api/            → FastAPI REST layer
-    dashboard/      → Streamlit live dashboard
     visualization/  → Graph + timeline renderers
     tests/          → Unit tests
 """

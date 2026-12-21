@@ -1,5 +1,5 @@
 # Runtime dependencies for the VORA server (web app + API), used by the Dockerfile.
-# requirements.txt also lists the Streamlit dashboard, tests and dev tools.
+# requirements.txt also lists PyTorch/Ultralytics, tests and dev tools.
 # No PyTorch: YOLO runs as an ONNX model on OpenCV (exported in the Dockerfile).
 
 python-dotenv>=1.0.0

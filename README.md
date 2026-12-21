@@ -27,10 +27,10 @@ notices when things move or disappear, and answers questions about the scene in 
 
 <p align="center">
   <a href="https://vora-9i32.onrender.com">
-    <img src="docs/screenshot.jpg" alt="VORA analysing an office video: detection boxes on the frame, a timeline of changes, an answer to 'Where is the chair?' and the list of objects in view" width="900"/>
+    <img src="docs/live-camera.gif" alt="VORA's live camera mode: a person walks into an office with a bicycle while boxes track the person, the bicycle, chairs and plants, the object list updates and the change log records what appeared and left" width="900"/>
   </a>
   <br/>
-  <sub>An office clip after analysis: tracked objects with confidence, what changed frame by frame, and a question answered from the world model.</sub>
+  <sub>Live camera mode, in real time: objects are tracked as they appear, move and leave, and the world model keeps up.</sub>
 </p>
 
 > [!NOTE]
@@ -170,6 +170,12 @@ One page, served by the same process as the API:
 
 It's responsive down to phone width, and the camera works anywhere served over HTTPS, including the live demo.
 
+<p align="center">
+  <img src="docs/screenshot.jpg" alt="VORA analysing an office video: detection boxes on the frame, a timeline of changes, an answer to 'Where is the chair?' and the list of objects in view" width="900"/>
+  <br/>
+  <sub>Video mode after analysis: tracked objects with confidence, what changed frame by frame, and a question answered from the world model.</sub>
+</p>
+
 ## Asking questions
 
 The question engine matches intent with fast patterns first. When Ollama is on, Gemma 2 handles anything the patterns miss.
@@ -227,7 +233,6 @@ python app.py --query "Where is the laptop?"                     # ask a questio
 ```bash
 python app.py --api                 # terminal 1: API on :8000
 npm --prefix frontend run dev       # terminal 2: hot-reloading UI on :5173
-streamlit run dashboard/dashboard.py   # optional analytics studio on :8501
 pytest                              # the test suite (also runs in CI on every push)
 ```
 
@@ -388,7 +393,6 @@ VORA/
 ├── video/frame_reader.py   # Frame sampling
 ├── visualization/          # Object graph and confidence chart exports
 ├── frontend/               # React 19 + Vite + Tailwind web app
-├── dashboard/              # Streamlit analytics studio
 ├── samples/                # Sample clip new demo visitors start with
 ├── tools/export_models.py  # Converts the models to ONNX (used by the Docker build)
 ├── tests/
