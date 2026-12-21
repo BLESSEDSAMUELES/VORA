@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libglib2.0-0
+          # CPU-only PyTorch: the default wheels bundle CUDA and are several GB.
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -r requirements.txt
+      - name: Run tests
+        env:
+          YOLO_CONFIG_DIR: /tmp/ultralytics
+          MPLCONFIGDIR: /tmp/matplotlib
+        run: pytest -q
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    name: Docker image
+    # The image Render deploys: catch a broken build here, before it goes live.
+    needs: [tests, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: vora:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run -d --name vora -p 8000:8000 -e VWM_MULTI_SESSION=true vora:ci
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8000/api/system/health; then echo; break; fi
+            sleep 2
+          done
+          curl -sf -c jar http://127.0.0.1:8000/ > /dev/null
+          for i in $(seq 1 60); do
+            curl -sf -b jar http://127.0.0.1:8000/api/system/status | grep -q '"ready":true' && break
+            sleep 2
+          done
+          stats=$(curl -sf -b jar http://127.0.0.1:8000/api/system/stats)
+          echo "$stats"
+          echo "$stats" | grep -q '"frames_processed":11'
+      - name: Server log
+        if: always()
+        run: docker logs vora 2>&1 | tail -40 || true

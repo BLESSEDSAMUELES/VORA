@@ -19,6 +19,7 @@ notices when things move or disappear, and answers questions about the scene in 
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/BLESSEDSAMUELES/VORA/actions/workflows/ci.yml/badge.svg)](https://github.com/BLESSEDSAMUELES/VORA/actions/workflows/ci.yml)
 
 [Live demo](https://vora-9i32.onrender.com) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Deploy](#deploy-for-free) · [API](#rest-api)
 
@@ -225,7 +226,7 @@ python app.py --query "Where is the laptop?"                     # ask a questio
 python app.py --api                 # terminal 1: API on :8000
 npm --prefix frontend run dev       # terminal 2: hot-reloading UI on :5173
 streamlit run dashboard/dashboard.py   # optional analytics studio on :8501
-pytest tests/
+pytest                              # the test suite (also runs in CI on every push)
 ```
 
 ### Optional: vision-language models
