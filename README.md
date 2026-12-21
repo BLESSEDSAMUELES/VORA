@@ -18,6 +18,7 @@ notices when things move or disappear, and answers questions about the scene in 
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [Live demo](https://vora-9i32.onrender.com) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Deploy](#deploy-for-free) · [API](#rest-api)
 
@@ -341,6 +342,10 @@ VORA/
 ├── Dockerfile, docker-entrypoint.sh, render.yaml
 └── requirements.txt, requirements-server.txt
 ```
+
+## License
+
+VORA is released under the [MIT License](LICENSE): you can use, change and share it freely, as long as the copyright notice stays with it.
 
 <div align="center">
 <br/>
