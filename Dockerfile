@@ -20,7 +20,7 @@ RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchvisi
 WORKDIR /model
 COPY tools/export_models.py .
 RUN python export_models.py /model \
- && test -f yolov8n.onnx && test -f mobilenet_v3_small.onnx
+ && test -f yolov8n.onnx && test -f yolov8s.onnx && test -f mobilenet_v3_small.onnx
 
 # ---- 3. Server -----------------------------------------------------------------
 # YOLO runs on OpenCV's DNN module: no PyTorch, so the server fits in 512 MB.
@@ -32,6 +32,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
     VWM_YOLO_ONNX=/app/yolov8n.onnx \
+    VWM_YOLO_VIDEO_ONNX=/app/yolov8s.onnx \
     VWM_EMBEDDER_ONNX=/app/mobilenet_v3_small.onnx
 
 # OpenCV runtime libraries
@@ -46,11 +47,13 @@ RUN pip install -r requirements-server.txt
 
 COPY . .
 COPY --from=web /web/dist ./frontend/dist
-COPY --from=model /model/yolov8n.onnx /model/mobilenet_v3_small.onnx ./
+COPY --from=model /model/yolov8n.onnx /model/yolov8s.onnx /model/mobilenet_v3_small.onnx ./
 
-# Fail the build if the detector can't load the ONNX model.
+# Fail the build if any ONNX model fails to load.
 RUN python -c "from vision.cv_detector import CVDetector; d = CVDetector(); \
 assert d.backend == 'onnx', 'YOLO ONNX model failed to load'; \
+from api.runtime import SharedModels; m = SharedModels(); m.get(); \
+assert m.describe() == {'live': 'yolov8n', 'video': 'yolov8s'}, m.describe(); \
 from vision.embeddings import AppearanceEmbedder; \
 assert AppearanceEmbedder().backend == 'onnx', 'Embedder ONNX model failed to load'"
 

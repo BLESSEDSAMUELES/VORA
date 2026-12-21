@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import threading
 import time
 import uuid
@@ -43,11 +44,16 @@ class RateLimited(RuntimeError):
 
 
 class SharedModels:
-    """YOLO and the appearance embedder, loaded once and shared by every workspace."""
+    """YOLO and the appearance embedder, loaded once and shared by every workspace.
+
+    Uploaded videos can use a second, more accurate YOLO model (VWM_YOLO_VIDEO_ONNX,
+    e.g. YOLOv8s) while the live camera keeps the fast one. Without it, both use the same.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.cv_detector = None
+        self.video_detector = None
         self.embedder = None
 
     @property
@@ -62,8 +68,38 @@ class SharedModels:
                 logger.info("Loading models (YOLO, appearance embedder)...")
                 embedder = AppearanceEmbedder()
                 self.cv_detector = CVDetector()
+                self.video_detector = self._load_video_detector(CVDetector) or self.cv_detector
                 self.embedder = embedder
             return self.cv_detector, self.embedder
+
+    def get_video_detector(self):
+        """The YOLO detector for uploaded videos (the live one when no second model is set)."""
+        self.get()
+        return self.video_detector
+
+    @staticmethod
+    def _load_video_detector(CVDetector):
+        path = os.environ.get("VWM_YOLO_VIDEO_ONNX", "").strip()
+        if not path:
+            return None
+        if not Path(path).is_file():
+            logger.warning("VWM_YOLO_VIDEO_ONNX=%s not found; videos use the live model.", path)
+            return None
+        detector = CVDetector(model_name=Path(path).with_suffix(".pt").name, onnx_path=path)
+        if detector.backend != "onnx":
+            logger.warning("Could not load %s; videos use the live model.", path)
+            return None
+        logger.info("Videos use %s.", Path(path).name)
+        return detector
+
+    def describe(self) -> Dict[str, str]:
+        """Which YOLO model each path uses, e.g. {'live': 'yolov8n', 'video': 'yolov8s'}."""
+        if self.cv_detector is None:
+            return {}
+        return {
+            "live": Path(self.cv_detector._model_name).stem,
+            "video": Path(self.video_detector._model_name).stem,
+        }
 
 
 @dataclass
@@ -216,6 +252,7 @@ class Runtime:
             "ready":       self.ready,
             "vlm_enabled": bool(self.config.use_vlm),
             "private":     self.private,
+            "models":      self.models.describe(),
             "limits": {
                 "max_video_seconds": self.config.max_video_seconds or None,
                 "max_upload_mb":     self.config.max_upload_mb,
@@ -308,6 +345,7 @@ class Runtime:
                     skip_vlm_check=True,
                     on_progress=on_progress,
                     should_cancel=self._cancel.is_set,
+                    detector=self.models.get_video_detector(),
                 )
             with self._state_lock:
                 job.summary = summary

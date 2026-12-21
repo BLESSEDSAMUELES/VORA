@@ -14,7 +14,7 @@ notices when things move or disappear, and answers questions about the scene in 
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-async_API-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![YOLOv8](https://img.shields.io/badge/YOLOv8n-ONNX_on_OpenCV-111F68?logo=opencv&logoColor=white)](https://github.com/ultralytics/ultralytics)
+[![YOLOv8](https://img.shields.io/badge/YOLOv8-ONNX_on_OpenCV-111F68?logo=opencv&logoColor=white)](https://github.com/ultralytics/ultralytics)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
@@ -67,7 +67,7 @@ how sure VORA is that it's really there, and everything that has happened to it.
 | 🔗 **Spatial relationships** | *on, above, below, left of, right of, near, inside*: one consistent relation per pair of objects, updated as they move. |
 | 🕒 **Complete history** | An append-only change log records every appearance, move, relation change and disappearance. |
 | 💬 **Ask in plain English** | "Where is the laptop?", "What changed since frame 5?", "Which objects disappeared?" |
-| ⚡ **Light enough for free hosting** | YOLOv8n runs as an ONNX model on OpenCV. No PyTorch on the server, about 340 MB of memory, about 65 ms per frame on CPU. |
+| ⚡ **Light enough for free hosting** | All models run as ONNX on OpenCV: no PyTorch on the server, and it starts in about 150 MB of memory. |
 
 ---
 
@@ -82,7 +82,7 @@ flowchart LR
 
     subgraph PERCEPTION ["Perception"]
         FR[Frame sampler<br/>2 fps at 640x480]
-        Y[YOLOv8n detector<br/>80 COCO classes]
+        Y[YOLOv8 detector<br/>80 COCO classes]
         S[Scene understanding<br/>spatial relations]
         VLM[Ollama VLM<br/>optional]
     end
@@ -115,7 +115,8 @@ flowchart LR
 ```
 
 ### 1 · Perception
-Frames are sampled at 2 fps (every frame for clips under 5 seconds) and passed to **YOLOv8n**.
+Frames are sampled at 2 fps (every frame for clips under 5 seconds) and passed to **YOLOv8**: the larger, more
+accurate **YOLOv8s** for uploaded videos, and the fast **YOLOv8n** for the live camera.
 The detector letterboxes, decodes and filters exactly like Ultralytics: on test frames the ONNX path gives
 the same confidences as PyTorch. Each object also gets an appearance fingerprint from **MobileNetV3**, so two chairs
 stay two chairs even when they move. The scene engine then works out the spatial relations between every pair of objects.
@@ -271,7 +272,7 @@ Locally this is off: there's a single world model in `data/`, as before.
 docker build -t vora .
 docker run -p 8000:8000 -v vora-data:/var/data vora
 ```
-The image is built in three stages: the web app, a throwaway stage that converts YOLOv8n and MobileNetV3 to ONNX
+The image is built in three stages: the web app, a throwaway stage that converts YOLOv8n, YOLOv8s and MobileNetV3 to ONNX
 with PyTorch ([`tools/export_models.py`](tools/export_models.py)),
 and a slim server with no PyTorch at all. Data lives in `/var/data`; the server runs as a non-root user and
 listens on `$PORT` when the host sets it.
@@ -281,11 +282,23 @@ Measured on CPU over the full flow (upload, live frames, exports, reset):
 
 | | PyTorch path (local) | ONNX path (deployed) |
 | :--- | ---: | ---: |
-| Peak memory | ~750 MB | **~340 MB** |
+| Peak memory | ~750 MB | **~250 MB** |
 | Live frame round trip | ~250 ms | **~65 ms** |
 | Startup | ~6 s | **~2 s** |
 
 Locally VORA still uses PyTorch: when no `.onnx` files are present, both models fall back to it.
+
+**Why two YOLO models.** On the same 172 frames from two clips:
+
+| | YOLOv8n (live camera) | YOLOv8s (uploaded videos) |
+| :--- | ---: | ---: |
+| Objects found | 568 | **789** |
+| Monitors / chairs | 103 / 213 | **222 / 262** |
+| Confidence on objects both find | 0.65 | **0.75** |
+| Detection time per frame | **~120 ms** | ~320 ms |
+
+YOLOv8s finds the white chairs and monitors that YOLOv8n misses, but it's almost three times slower: right for
+videos, where accuracy matters and nobody waits frame by frame, and too slow for a live camera on a small server.
 
 Both ONNX models give the same output as PyTorch (cosine similarity 1.000 on every test crop). On the sample clip,
 MobileNetV3 fingerprints of the same object across frames average 0.97, and of different objects of the same class
@@ -339,6 +352,7 @@ Set these as environment variables or in `.env` (see [`.env.example`](.env.examp
 | `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Below this an object is absent |
 | `VWM_VISION_MODEL` / `VWM_LLM_MODEL` | `moondream` / `gemma2:2b` | Ollama models, when enabled |
 | `VWM_YOLO_ONNX` | `yolov8n.onnx` | ONNX model to use; falls back to PyTorch if missing |
+| `VWM_YOLO_VIDEO_ONNX` | *(unset)* | A second, more accurate YOLO for uploaded videos (the image uses YOLOv8s); unset = same as live |
 | `VWM_EMBEDDER_ONNX` | `mobilenet_v3_small.onnx` | Appearance model; falls back to PyTorch, then a colour histogram |
 | `VWM_MULTI_SESSION` | `false` | Public demo mode: a private world model per browser |
 | `VWM_MAX_SESSIONS` / `VWM_SESSION_IDLE_MINUTES` | `40` / `60` | Workspaces kept at once, and how long an idle one lives |

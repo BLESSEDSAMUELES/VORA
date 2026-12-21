@@ -124,6 +124,7 @@ class WorldModelPipeline:
         image: "Image.Image",
         frame_id: int,
         timestamp_s: float,
+        detector=None,
     ) -> dict:
         """
         Run one frame through the full pipeline and write it to the world model.
@@ -133,13 +134,17 @@ class WorldModelPipeline:
         Returns:
             dict with frame_id, timestamp_s, room, elapsed_ms, delta summary and
             the YOLO detections (pixel bboxes in the frame's own size).
+
+        detector: optional YOLO detector to use instead of the pipeline's own
+        (uploaded videos can use a larger, more accurate model than live frames).
         """
         start_time = time.monotonic()
 
         # ── 1a. YOLOv8 CV detection (primary — always has bboxes) ──
         cv_detections = []
-        if self.cv_detector.is_available():
-            cv_detections = self.cv_detector.detect(image)
+        cv_detector = detector or self.cv_detector
+        if cv_detector.is_available():
+            cv_detections = cv_detector.detect(image)
             logger.debug("  CV (YOLO): %d objects detected", len(cv_detections))
 
         # ── 1b. VLM for room context only (best-effort, skipped if disabled) ──
@@ -220,6 +225,7 @@ class WorldModelPipeline:
         start_frame_id: int | None = None,
         on_progress=None,
         should_cancel=None,
+        detector=None,
     ) -> dict:
         """
         Process an entire video file through the world model pipeline.
@@ -230,6 +236,7 @@ class WorldModelPipeline:
             start_frame_id:  First frame id to use (default: continue after DB's latest)
             on_progress:     Optional callback(done: int, total: int, result: dict)
             should_cancel:   Optional callable returning True to stop early
+            detector:        Optional YOLO detector for this video (default: the pipeline's)
 
         Returns:
             Summary dict with processing stats
@@ -261,6 +268,7 @@ class WorldModelPipeline:
             try:
                 result = self.process_frame(
                     frame_data.image, frame_data.frame_id, frame_data.timestamp_s,
+                    detector=detector,
                 )
             except Exception as e:
                 logger.exception("Frame %d failed: %s", frame_data.frame_id, e)
@@ -389,7 +397,9 @@ def main() -> int:
             shutil.rmtree(frames_dir)
             logger.info("Deleted existing extracted frames: %s", frames_dir)
 
-    pipeline = WorldModelPipeline()
+    # Only the CLI modes need a pipeline here; the API builds its own (with shared models),
+    # so `--api` alone mustn't load a second, unused copy of YOLO and the embedder.
+    pipeline = WorldModelPipeline() if (args.query or args.video) else None
 
     # Query mode
     if args.query:
@@ -421,12 +431,13 @@ def main() -> int:
         try:
             import uvicorn
             from api.endpoints import create_app
-            logger.info("Starting FastAPI on http://%s:%d", pipeline.config.api_host, pipeline.config.api_port)
-            logger.info("Swagger docs: http://localhost:%d/docs", pipeline.config.api_port)
+            cfg = get_config()
+            logger.info("Starting FastAPI on http://%s:%d", cfg.api_host, cfg.api_port)
+            logger.info("Swagger docs: http://localhost:%d/docs", cfg.api_port)
             uvicorn.run(
                 create_app(),
-                host=pipeline.config.api_host,
-                port=pipeline.config.api_port,
+                host=cfg.api_host,
+                port=cfg.api_port,
                 log_level=args.log_level.lower(),
             )
         except ImportError:

@@ -50,7 +50,7 @@ def build_sample(video: Path, out_dir: Path, config: Any = None, models: Any = N
     })
     cv_detector, embedder = models.get()
     pipeline = WorldModelPipeline(cv_detector=cv_detector, embedder=embedder, config=cfg)
-    summary = pipeline.process_video(video, skip_vlm_check=True)
+    summary = pipeline.process_video(video, skip_vlm_check=True, detector=models.get_video_detector())
 
     # Copy into a fresh, self-contained DB file (no -wal/-shm beside it).
     shutil.rmtree(out_dir, ignore_errors=True)

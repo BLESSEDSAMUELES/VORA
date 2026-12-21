@@ -13,9 +13,11 @@ from ultralytics import YOLO
 out = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 out.mkdir(parents=True, exist_ok=True)
 
-# Detector. dynamic=True: the server feeds rectangular inputs (e.g. 640x480), like Ultralytics does.
-onnx = YOLO("yolov8n.pt").export(format="onnx", imgsz=640, opset=12, dynamic=True, simplify=False)
-Path(onnx).replace(out / "yolov8n.onnx")
+# Detectors: YOLOv8n for the live camera (fast), YOLOv8s for uploaded videos (more accurate).
+# dynamic=True: the server feeds rectangular inputs (e.g. 640x480), like Ultralytics does.
+for name in ("yolov8n", "yolov8s"):
+    onnx = YOLO(f"{name}.pt").export(format="onnx", imgsz=640, opset=12, dynamic=True, simplify=False)
+    Path(onnx).replace(out / f"{name}.onnx")
 
 # Appearance embedder: MobileNetV3-small without its classifier (576 features per object crop).
 net = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
