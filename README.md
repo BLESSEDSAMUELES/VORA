@@ -1,498 +1,342 @@
-# VORA: Visual Observation & Reasoning Agent
-### A Spatiotemporally Grounded, Self-Correcting Vision World Model
+<div align="center">
 
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.109%2B-009688.svg)](https://fastapi.tiangolo.com/)
-[![YOLOv8](https://img.shields.io/badge/YOLOv8-Ultralytics-00FFFF.svg)](https://github.com/ultralytics/ultralytics)
-[![Ollama](https://img.shields.io/badge/Ollama-VLMs%20%26%20LLMs-white.svg)](https://ollama.com/)
-[![React](https://img.shields.io/badge/React-18-61DAFB.svg)](https://react.dev/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.31%2B-FF4B4B.svg)](https://streamlit.io/)
-[![SQLite WAL](https://img.shields.io/badge/Storage-SQLite%20WAL-003B57.svg)](https://sqlite.org/)
+# VORA
 
-**Live demo:** https://vora-9i32.onrender.com (free plan: the first visit after a quiet spell takes about a minute to wake it)
+### Visual Observation & Reasoning Agent
+
+**A vision world model that remembers what it sees.**
+Point it at a video or a live camera: VORA detects every object, keeps track of each one over time,<br/>
+notices when things move or disappear, and answers questions about the scene in plain English.
+
+<br/>
+
+[![Live demo](https://img.shields.io/badge/Live_demo-vora--9i32.onrender.com-F5C518?style=for-the-badge&logo=render&logoColor=black)](https://vora-9i32.onrender.com)
+
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-async_API-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![YOLOv8](https://img.shields.io/badge/YOLOv8n-ONNX_on_OpenCV-111F68?logo=opencv&logoColor=white)](https://github.com/ultralytics/ultralytics)
+[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
+[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
+
+[Live demo](https://vora-9i32.onrender.com) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Deploy](#deploy-for-free) · [API](#rest-api)
+
+</div>
+
+> [!NOTE]
+> The demo runs on Render's free plan. If nobody has visited for a while, the first page load takes about a minute while the server wakes up.
 
 ---
 
-## 🌟 Executive Overview
+## Why VORA
 
-**VORA (Visual Observation & Reasoning Agent)** is an autonomous **Vision World Model** engineered to bridge the gap between raw video perception and high-level cognitive reasoning. 
+An object detector looks at each frame on its own. It forgets everything between frames, so one laptop
+becomes three "detections", a flicker looks like the laptop vanished, and you can't ask what happened.
 
-Traditional computer vision pipelines treat video as isolated sequences of static images—running object detectors frame-by-frame, discarding temporal context, and suffering from transient flickers, duplicate entities, and hallucinations. 
-
-**VORA treats perception as continuous evidence collection.** It builds and maintains an evolving **4D Spatiotemporal Knowledge Graph** (Space + Time) of the physical world. VORA tracks object persistence across time, resolves spatial topology (e.g., *on*, *near*, *inside*), balances epistemic belief states through probabilistic confirmation and decay, and synthesizes natural language answers to complex temporal questions.
+VORA keeps a **world model**: a persistent record of every object, where it is, what it's next to,
+how sure VORA is that it's really there, and everything that has happened to it.
 
 ```
-       Traditional Object Detector                   VORA Vision World Model
-┌──────────────────────────────────────┐     ┌──────────────────────────────────────┐
-│  Frame 1: [Laptop 0.9]               │     │  World State: Object #42 (Laptop)    │
-│  Frame 2: [Laptop 0.88, Desk 0.95]   │ vs. │  • Trajectory: On Desk [F1-F12]      │
-│  Frame 3: [No detections (flicker)]  │     │  • Movement: Relocated to Chair [F13]│
-│  Frame 4: [Laptop 0.85] (New ID!)    │     │  • Belief: 0.98 (Confirmed across 12F)│
-│  Result: 3 separate detections       │     │  • Queryable: "Where was the laptop?"│
-└──────────────────────────────────────┘     └──────────────────────────────────────┘
+        A plain object detector                       VORA
+┌──────────────────────────────────────┐     ┌──────────────────────────────────────────┐
+│  Frame 1: laptop 0.90                │     │  Laptop #1                               │
+│  Frame 2: laptop 0.88, chair 0.95    │     │  • on the desk, frames 1–12              │
+│  Frame 3: (nothing: missed)          │ ──▶ │  • moved to the chair at frame 13        │
+│  Frame 4: laptop 0.85  ← "new" one?  │     │  • belief 0.98, confirmed in 12 frames   │
+│  Result: 3 unrelated detections      │     │  • "Where is the laptop?" → on the chair │
+└──────────────────────────────────────┘     └──────────────────────────────────────────┘
 ```
 
----
+## Highlights
 
-## 🚀 Key Capabilities
-
-- 👁️ **Dual-Perception Subsystem**: Blends high-speed, pixel-accurate bounding box detections (**YOLOv8n**) with rich semantic context and room categorization from Vision-Language Models (**Moondream2 / LLaVA 7B**).
-- 🧠 **3-Tier Identity Reconciliation Engine**: Resolves object identity over time using a cascaded matching strategy: *Exact Position $\rightarrow$ Spatial Intersection over Union (IoU) $\rightarrow$ RapidFuzz Token Distance*.
-- 📉 **Epistemic Belief Dynamics**: Maintains mathematically sound belief confidences for every object. Confirmations reinforce confidence, contradictions trigger penalties, and unseen entities undergo temporal decay before graceful eviction.
-- 📐 **Spatial Relationship Topology**: Computes geometric relations (*on, above, below, left_of, right_of, contains, near*) dynamically to form an interconnected scene graph.
-- 🕒 **Immutable Temporal Change Log**: Append-only transaction logging records every appearance, spatial shift, attribute change, and disappearance.
-- 💬 **Temporal Natural Language Reasoning**: Answers complex multi-frame queries (*"Where is the laptop?", "What changed since frame 5?", "Which objects disappeared?"*) with human-readable temporal explanations.
-- 🖥️ **Multi-Interface Ecosystem**:
-  - **Modern React + Vite Web Console**: Dark-mode glassmorphism dashboard with synchronized video playback, live bounding boxes, graph inspector, and JSON tree.
-  - **Streamlit Analytics Studio**: Interactive NetworkX knowledge graphs and metric charts.
-  - **FastAPI REST & SSE Server**: Complete OpenAPI endpoints with real-time Server-Sent Events.
-  - **CLI Pipeline**: Fast batch processing and interactive terminal querying.
+| | |
+| :--- | :--- |
+| 🎥 **Video and live camera** | Upload a clip and watch it analysed frame by frame, or analyse your webcam in real time. Both feed the same world model. |
+| 🧭 **Stable identities** | Each object keeps its ID across frames using position, overlap, a Kalman motion tracker and an appearance fingerprint. |
+| 📉 **Belief, not just detection** | Every object has a confidence that rises when it's seen again and decays when it isn't, so one-frame glitches never become "objects". |
+| 🔗 **Spatial relationships** | *on, above, below, left of, right of, near, inside*: one consistent relation per pair of objects, updated as they move. |
+| 🕒 **Complete history** | An append-only change log records every appearance, move, relation change and disappearance. |
+| 💬 **Ask in plain English** | "Where is the laptop?", "What changed since frame 5?", "Which objects disappeared?" |
+| ⚡ **Light enough for free hosting** | YOLOv8n runs as an ONNX model on OpenCV. No PyTorch on the server, about 340 MB of memory, about 65 ms per frame on CPU. |
 
 ---
 
-## 🏗️ System Architecture & Workflow
-
-### High-Level End-to-End Pipeline
+## How it works
 
 ```mermaid
-flowchart TD
-    subgraph INGESTION ["1. Video Ingestion & Sampling"]
-        V[Video File / Stream] --> FR[FrameReader<br/>Adaptive FPS & Scaling]
-        FR --> FD[(Extracted Frames<br/>data/frames/)]
+flowchart LR
+    subgraph IN["Input"]
+        V["Video upload"]
+        C["Live camera<br/>(browser)"]
     end
 
-    subgraph PERCEPTION ["2. Dual-Engine Perception Subsystem"]
-        FD --> YOLO[YOLOv8 CV Detector<br/>Bounding Boxes & COCO Classes]
-        FD --> VLM[Vision-Language Model<br/>Moondream2 / LLaVA 7B]
-        YOLO --> SP[SceneParser & Normalizer]
-        VLM --> SP
-        SP --> SF[Typed SceneFrame]
+    subgraph SEE["Perception"]
+        FR["Frame sampler<br/>2 fps, 640×480"]
+        Y["YOLOv8n detector<br/>80 COCO classes"]
+        S["Scene understanding<br/>spatial relations"]
+        VLM["Ollama VLM<br/>(optional)"]
     end
 
-    subgraph REASONING ["3. Spatial & Semantic Reasoning"]
-        SF --> SU[SceneUnderstanding Engine<br/>2D Spatial Topology & Room Heuristics]
-        SU --> ES[EnrichedScene Graph]
+    subgraph THINK["World model"]
+        R["Reconciler<br/>identity matching<br/>+ Kalman tracking"]
+        B["Belief manager<br/>confidence & decay"]
+        U["Updater<br/>one transaction per frame"]
+        DB[("SQLite · WAL<br/>10 tables")]
     end
 
-    subgraph BRAIN ["4. State Reconciliation Engine (The Brain)"]
-        ES --> SRE[StateReconciliationEngine]
-        DB_READ[(SQLite World DB<br/>WAL Mode)] -->|Active Entities| SRE
-        SRE -->|Tier 1: Location Match<br/>Tier 2: IoU >= 0.40<br/>Tier 3: RapidFuzz >= 0.75| DELTA[ReconciliationDelta]
+    subgraph OUT["Use it"]
+        W["Web app"]
+        Q["Question engine"]
+        A["REST API + SSE"]
     end
 
-    subgraph BELIEF ["5. Epistemic Belief Manager"]
-        DELTA --> BM[BeliefManager<br/>Confidence Scoring & Decay Engine]
-        BM --> BU[BeliefUpdates & State Transitions]
-    end
-
-    subgraph STORAGE ["6. Atomic State Persistence"]
-        DELTA --> WMU[WorldModelUpdater]
-        BU --> WMU
-        WMU -->|ACID Transaction| DB_WRITE[(SQLite Repository Layer<br/>9 Relational Tables)]
-    end
-
-    subgraph INTERFACES ["7. Access & Presentation Layer"]
-        DB_WRITE --> QE[QueryEngine<br/>Gemma 2 LLM + Intent Router]
-        DB_WRITE --> API[FastAPI Server & SSE Stream]
-        API --> REACT[React 18 + Vite Web App]
-        DB_WRITE --> DASH[Streamlit Analytics Studio]
-        QE --> CLI[CLI Terminal Query Console]
-    end
-
-    style INGESTION fill:#1e293b,stroke:#3b82f6,stroke-width:2px,color:#fff
-    style PERCEPTION fill:#1e293b,stroke:#10b981,stroke-width:2px,color:#fff
-    style REASONING fill:#1e293b,stroke:#8b5cf6,stroke-width:2px,color:#fff
-    style BRAIN fill:#1e293b,stroke:#f59e0b,stroke-width:2px,color:#fff
-    style BELIEF fill:#1e293b,stroke:#ec4899,stroke-width:2px,color:#fff
-    style STORAGE fill:#1e293b,stroke:#06b6d4,stroke-width:2px,color:#fff
-    style INTERFACES fill:#1e293b,stroke:#6366f1,stroke-width:2px,color:#fff
+    V --> FR --> Y
+    C --> Y
+    Y --> S
+    VLM -.-> S
+    S --> R --> B --> U --> DB
+    DB --> W & Q & A
 ```
 
----
+### 1 · Perception
+Frames are sampled at 2 fps (every frame for clips under 5 seconds) and passed to **YOLOv8n**.
+The detector letterboxes, decodes and filters exactly like Ultralytics: on test frames the ONNX path gives
+the same confidences as PyTorch. The scene engine then works out the spatial relations between every pair of objects.
+An Ollama vision-language model can add room and scene descriptions, but VORA runs fine without it.
 
-## 🔬 Core Pipeline Components
-
-### 1. Video Ingestion & Temporal Sampling (`video/frame_reader.py`)
-- Extracts frames at a controlled sample rate (default `2.0 FPS`), decoupled from the camera's native framerate.
-- **Auto Short-Video Detection**: Automatically detects clips shorter than 5 seconds and switches to full-framerate processing to avoid missing transient events.
-- Normalizes and resizes frames (e.g., $640 \times 480$) for optimal neural inference speed while caching frame images for client playback and debugging.
-
-### 2. Dual-Engine Perception Pipeline (`vision/`)
-- **Spatial Geometry Detector (`vision/cv_detector.py`)**: Runs YOLOv8n to yield pixel-accurate bounding boxes $[x_1, y_1, x_2, y_2]$, normalized coordinates, class labels, and spatial quadrant hints (`top-left`, `middle-center`, etc.).
-- **Semantic Scene Understanding (`vision/detector.py`)**: Leverages local Ollama VLMs (Moondream2 / LLaVA 7B) to classify room contexts, scene ambiance, and global visual descriptors.
-- **Scene Parser (`vision/parser.py`)**: Merges CV detections with VLM context into a typed, structured `SceneFrame` schema with robust error fallbacks.
-
-### 3. Spatial Topology Engine (`vision/scene_understanding.py`)
-- Analyzes spatial relationships between all pairs of bounding boxes in 2D space:
-  - **`on` / `above`**: Object bounding box is vertically resting atop another with horizontal overlap.
-  - **`inside` / `contains`**: Bounding box containment checking.
-  - **`left_of` / `right_of` / `near`**: Relative centroid coordinate analysis and Euclidean proximity thresholding.
-- Generates an interconnected `EnrichedScene` graph with semantic room labeling.
-
-### 4. State Reconciliation Engine (`world_model/reconciler.py`)
-The cognitive brain of VORA. Given an incoming `EnrichedScene`, it determines what changed relative to the persisted world model without mutating the database directly:
+### 2 · Identity matching
+For every detection, the reconciler decides: *have I seen this object before?*
 
 ```mermaid
-graph LR
-    D[Incoming Detection] --> T1{1. Exact Match?<br/>Class + Location}
-    T1 -- Yes --> Match[Matched World Object]
-    T1 -- No --> T2{2. Spatial IoU?<br/>Overlap >= 0.40}
-    T2 -- Yes --> Match
-    T2 -- No --> T3{3. Label Fuzzy Sim?<br/>RapidFuzz >= 0.75}
-    T3 -- Yes --> Match
-    T3 -- No --> New[New Object Discovered]
+flowchart LR
+    D["Detection"] --> T1{"Same class,<br/>same place?"}
+    T1 -- yes --> M["Known object"]
+    T1 -- no --> T2{"Box overlap<br/>IoU ≥ 0.40?"}
+    T2 -- yes --> M
+    T2 -- no --> T3{"Label similarity ≥ 0.75<br/>+ predicted motion<br/>+ appearance match?"}
+    T3 -- yes --> M
+    T3 -- no --> N["New object"]
 ```
 
-- Outputs a typed `ReconciliationDelta` containing:
-  - `new_objects`: Newly observed entities.
-  - `confirmed_objects`: Existing objects re-observed in consistent states.
-  - `moved_objects`: Known objects that shifted spatial coordinates/quadrants.
-  - `attribute_changes`: Alterations in color, posture, or state.
-  - `disappeared_objects`: Previously known objects not visible in the current frame.
-  - `relationship_changes`: Formed or dissolved spatial relations.
+The result is a typed delta: new, confirmed, moved and disappeared objects, plus relationship changes.
 
-### 5. Epistemic Belief Manager (`world_model/belief_manager.py`)
-Implements probabilistic confidence tracking to prevent false positives and eliminate hallucinations:
+### 3 · Belief
+Confidence is updated every frame, so VORA trusts what it sees repeatedly and lets go of what it doesn't:
 
-$$\text{Initial Observation: } C_0 = C_{\text{raw}} \times 0.95$$
+| Event | Update |
+| :--- | :--- |
+| First seen | $C_0 = 0.95 \cdot C_{\text{detector}}$ |
+| Seen again | $C \leftarrow \min(0.99,\ C + 0.12)$ |
+| Contradicted | $C \leftarrow \max(0.10,\ C - 0.10)$ |
+| Not seen | $C \leftarrow 0.8 \cdot C$ |
 
-$$\text{Confirmation (Seen Again): } C_{t+1} = \min(0.99, C_t + 0.12)$$
+$C \ge 0.70$ is **present**, $0.60 \le C < 0.70$ is **uncertain**, and below $0.60$ the object is **absent**.
+After a video, objects seen in only one frame with low confidence are purged as noise.
 
-$$\text{Contradiction / Relocation: } C_{t+1} = \max(0.10, C_t - 0.10)$$
-
-$$\text{Temporal Absence Decay: } C_{t+1} = C_t \times (1 - 0.20)$$
-
-- **State Transition Matrix**:
-  - $C \ge 0.70$: Object status is `present` (Active & confirmed).
-  - $0.60 \le C < 0.70$: Object status degrades to `uncertain`.
-  - $C < 0.60$: Object status transitions to `absent` (Evicted from active graph).
-- **Post-Processing Purge**: Automatically cleanses single-frame noise and low-confidence visual artifacts at the end of video execution.
-
-### 6. Relational Knowledge Graph Schema (`world_model/database.py`)
-Persistent storage implemented over **SQLite with Write-Ahead Logging (WAL)** enabled for simultaneous read/write concurrency across 9 relational tables:
-
-```
-┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
-│      rooms      │◄──────┤     objects     │◄──────┤     beliefs     │
-│─────────────────│       │─────────────────│       │─────────────────│
-│ room_id (PK)    │       │ object_id (PK)  │       │ belief_id (PK)  │
-│ name            │       │ class, label    │       │ object_id (FK)  │
-│ type            │       │ room_id (FK)    │       │ conf, confirms  │
-│ confidence      │       │ bbox_x1..y2     │       │ contradicts     │
-│ first/last_seen │       │ confidence      │       │ decay_rate      │
-└─────────────────┘       │ status          │       └─────────────────┘
-                          │ first/last_seen │
-                          └────────┬────────┘
-                                   │
-         ┌─────────────────────────┼─────────────────────────┐
-         │                         │                         │
-         ▼                         ▼                         ▼
-┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
-│  relationships  │       │   attributes    │       │  observations   │
-│─────────────────│       │─────────────────│       │─────────────────│
-│ rel_id (PK)     │       │ attr_id (PK)    │       │ obs_id (PK)     │
-│ subject_id (FK) │       │ object_id (FK)  │       │ frame_id (FK)   │
-│ predicate       │       │ key, value      │       │ object_id (FK)  │
-│ object_id (FK)  │       │ confidence      │       │ bbox, class     │
-└─────────────────┘       └─────────────────┘       └─────────────────┘
-         ▲                         ▲                         ▲
-         │                         │                         │
-         └─────────────────────────┼─────────────────────────┘
-                                   │
-┌─────────────────┐       ┌────────┴────────┐       ┌─────────────────┐
-│     frames      │◄──────┤     history     │       │   world_state   │
-│─────────────────│       │─────────────────│       │─────────────────│
-│ frame_id (PK)   │       │ history_id (PK) │       │ snapshot_id(PK) │
-│ timestamp_s     │       │ frame_id (FK)   │       │ frame_id (FK)   │
-│ room_id (FK)    │       │ object_id (FK)  │       │ snapshot_json   │
-│ object_count    │       │ change_type     │       │ created_at      │
-│ processing_ms   │       │ old/new_value   │       └─────────────────┘
-└─────────────────┘       └─────────────────┘
-```
+### 4 · Memory
+Everything lives in SQLite (write-ahead logging, so the web app reads while the pipeline writes):
+`objects` · `beliefs` · `relationships` · `attributes` · `observations` · `frames` · `history` · `rooms` · `world_state` · `actions`.
 
 ---
 
-## 💬 Natural Language Reasoning & Query Engine
+## The web app
 
-The Query Engine (`world_model/query_engine.py`) translates unstructured natural language inquiries into structured spatiotemporal database queries. It uses a **Gemma 2 2B** LLM classifier with deterministic regex fallback covering 11 intent classes:
+One page, served by the same process as the API:
 
-| Query Intent | Example Natural Language Query | Output Formulation |
-| :--- | :--- | :--- |
-| `LOCATE_OBJECT` | *"Where is the laptop?"* | Exact room, spatial coordinates, and parent object relationship. |
-| `LIST_CLASS` | *"List all chairs in the room"* | Set of detected chairs, their states, and confidence metrics. |
-| `COUNT_CLASS` | *"How many people are visible?"* | Discrete entity count with confidence-weighted verification. |
-| `TEMPORAL_DIFF` | *"What changed since frame 5?"* | Structured diff of arrivals, departures, and relocated objects. |
-| `WORLD_DUMP` | *"Show the full world model"* | Complete JSON snapshot of all active entities and relations. |
-| `STATUS_FILTER` | *"Which objects disappeared?"* | Objects that degraded to `absent` along with their departure frame. |
-| `OBJECT_HISTORY`| *"What happened to the water bottle?"* | Chronological narrative across frame ranges ($F_1 \rightarrow F_8$). |
-| `ROOM_FILTER` | *"Show everything in the office"* | Spatial partition of objects located within a target room. |
-| `CLASS_FILTER` | *"Find all electronic devices"* | Semantic category expansion (e.g. laptop, monitor, keyboard, mouse). |
-| `LOCATION_FILTER`| *"List all items on the desk"* | Relational lookup for objects with predicate `on(Desk)`. |
-| `CONFIDENCE` | *"What are the most uncertain objects?"* | Ranked listing of objects with low confirmation counts or decay. |
+- **Upload a video** (drag and drop) and follow progress live, with a Stop button.
+- **Live camera** at 1, 2 or 4 frames a second, with boxes drawn over the picture.
+- **Frame player**: step or play through analysed frames; the timeline marks frames where something appeared, moved or left.
+- **Objects**: what's in view and what left, with confidence, position, relations and full history. Select one to highlight it.
+- **Ask**: questions in plain English, answered from the world model.
+- **Clear and export**: start over, or download the object graph and the confidence chart.
 
----
+It's responsive down to phone width, and the camera works anywhere served over HTTPS, including the live demo.
 
-## 💻 User Interfaces & Visualizations
+## Asking questions
 
-### 1. Web app (`frontend/`)
-A React + Vite app, served by the API server in production:
-- **Upload a video** (drag and drop, or pick one already on the server) and watch it being analysed frame by frame, with progress and a Stop button.
-- **Live camera**: analyse your webcam in real time (1, 2 or 4 frames a second). Boxes are drawn on the live picture, and every frame feeds the same world model.
-- **Frame player**: step or play through analysed frames with detection boxes; the scrubber marks frames where something appeared, moved or left.
-- **Objects**: what is in view now and what left, with confidence, position, relations to other objects and each object's history. Selecting one highlights it on the frame.
-- **Ask**: natural-language questions about the scene ("Where is the laptop?", "What disappeared?").
-- **Clear** the world model to start over, and **export** the object map or confidence chart.
+The question engine matches intent with fast patterns first. When Ollama is on, Gemma 2 handles anything the patterns miss.
 
-### 2. Streamlit Analytics Studio (`dashboard/dashboard.py`)
-- Real-time NetworkX relationship graph rendering.
-- Tabular inspection of all 9 database tables.
-- System throughput statistics (FPS, latency per frame, DB transaction time).
-
-### 3. FastAPI REST & SSE Backend (`api/endpoints.py`)
-- Auto-generated Swagger documentation at `http://localhost:8000/docs`.
-- Real-time Server-Sent Events (SSE) stream at `/api/stream/events`.
+| Intent | Example |
+| :--- | :--- |
+| Locate | *Where is the laptop?* |
+| List / count | *List all chairs* · *How many people are visible?* |
+| Changes | *What changed since frame 5?* |
+| Status | *Which objects disappeared?* |
+| History | *What happened to the bottle?* |
+| Location | *What is on the desk?* |
+| Category / room | *Find all electronic devices* · *What's in the office?* |
+| Confidence | *Which objects are uncertain?* |
+| Cause | *Why did the cup move?* |
+| Everything | *Show the full world model* |
 
 ---
 
-## 📂 Project Structure
+## Quick start
 
-```
-Vision World Model/
-├── app.py                      # Master pipeline entrypoint & CLI interface
-├── config.py                   # Pydantic BaseSettings environment configuration
-├── requirements.txt            # Python dependencies
-├── .env.example                # Sample environment variables
-├── yolov8n.pt                  # YOLOv8 nano model weights
-│
-├── video/
-│   └── frame_reader.py         # OpenCV video frame extractor (adaptive FPS)
-│
-├── vision/
-│   ├── cv_detector.py          # YOLOv8 object detector (bounding boxes & COCO classes)
-│   ├── detector.py             # Ollama VLM wrapper (Moondream2 / LLaVA 7B)
-│   ├── parser.py               # Robust VLM & CV text parser → typed SceneFrame
-│   └── scene_understanding.py  # Spatial reasoning, 2D geometry & room context
-│
-├── world_model/
-│   ├── database.py             # SQLite WAL 9-table schema & Repository pattern
-│   ├── reconciler.py           # State Reconciliation Engine (3-tier object matching)
-│   ├── belief_manager.py       # Epistemic confidence scoring & temporal decay
-│   ├── updater.py              # Atomic database transaction writer
-│   └── query_engine.py         # Natural language intent parser & response synthesizer
-│
-├── models/                     # Pydantic schemas
-│   ├── object.py               # BoundingBox, DetectedObject, WorldObject
-│   ├── observation.py          # SceneFrame, EnrichedScene
-│   ├── relationship.py         # Relationship, SpatialRelationship
-│   ├── room.py                 # Room entity
-│   ├── belief.py               # Belief, BeliefUpdate
-│   └── world_state.py          # ReconciliationDelta, HistoryEntry, QueryResult
-│
-├── api/
-│   └── endpoints.py            # FastAPI REST & SSE live stream routers
-│
-├── dashboard/
-│   └── dashboard.py            # Streamlit live analytics studio
-│
-├── frontend/                   # React 18 + Vite Web App
-│   ├── index.html
-│   ├── package.json
-│   ├── vite.config.js
-│   └── src/
-│       ├── App.jsx             # 12-panel grid layout
-│       ├── components/         # VideoStream, WorldGraph, QueryPanel, Timeline
-│       └── hooks/              # useWorldModel (SSE), useFramePlayback
-│
-├── data/
-│   ├── videos/                 # Input video directory
-│   ├── frames/                 # Extracted frame image cache
-│   └── world.db                # SQLite persistent world model database
-│
-└── tests/
-    ├── test_reconciler.py      # Reconciliation engine unit tests
-    ├── test_belief_manager.py  # Belief scoring unit tests
-    └── generate_sample_video.py# Synthetic test video generator
-```
+**Needs:** Python 3.11+ and Node.js 18+. Ollama is optional.
 
----
-
-## ⚡ Installation & Quick Start
-
-### 1. Prerequisites
-- **Python**: `3.11` or higher
-- **Node.js**: `18+` (to build the web app)
-- **Ollama**: optional. VORA runs on YOLO only by default; see below to turn on the vision-language models.
-
-### 2. Set up Python
 ```bash
+git clone https://github.com/BLESSEDSAMUELES/VORA.git
+cd VORA
+
 python -m venv venv
-# Windows:
-.\venv\Scripts\activate
-# Linux/macOS:
-source venv/bin/activate
-
+source venv/bin/activate          # Windows: .\venv\Scripts\activate
 pip install -r requirements.txt
-```
 
-### 3. Build the web app
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
-```
+npm --prefix frontend install
+npm --prefix frontend run build
 
-### 4. Run it
-```bash
 python app.py --api
 ```
-Open **http://localhost:8000**. One process serves the web app, the API (`/api/...`) and the API docs (`/docs`).
-YOLOv8 weights (`yolov8n.pt`) download on first start.
 
-To use it from other devices on your network, set `VWM_API_HOST=0.0.0.0`. Browsers only allow camera access
-on `https://` or `localhost`, so for live camera from another device put VORA behind an HTTPS reverse proxy.
+Open **http://localhost:8000**: the web app, the API under `/api` and interactive docs at `/docs`.
+YOLOv8 weights download on first start.
 
-### Run with Docker
+> [!TIP]
+> To use VORA from another device on your network, set `VWM_API_HOST=0.0.0.0`. Browsers only allow the camera
+> on `https://` or `localhost`, so for live camera from another device put VORA behind HTTPS.
+
+### Command line
+
+```bash
+python app.py --video data/videos/office_scene.mp4 --reset-db   # build a world model from a video
+python app.py --video clip.mp4 --every-frame                     # analyse every frame of a short clip
+python app.py --query "Where is the laptop?"                     # ask a question
+```
+
+### Develop
+
+```bash
+python app.py --api                 # terminal 1: API on :8000
+npm --prefix frontend run dev       # terminal 2: hot-reloading UI on :5173
+streamlit run dashboard/dashboard.py   # optional analytics studio on :8501
+pytest tests/
+```
+
+### Optional: vision-language models
+
+Set `VWM_USE_VLM=true` in `.env`, start Ollama, then:
+
+```bash
+ollama pull moondream     # room and scene descriptions
+ollama pull gemma2:2b     # fallback for questions the patterns don't cover
+```
+
+---
+
+## Deploy for free
+
+### Render (what the live demo uses)
+[`render.yaml`](render.yaml) is a ready-made Blueprint for a free Docker web service with HTTPS.
+
+1. In the [Render dashboard](https://dashboard.render.com/blueprints) choose **New Blueprint Instance**.
+2. Connect GitHub, pick this repository and apply. The first build takes about 10 minutes, and every push to `main` redeploys.
+
+> [!IMPORTANT]
+> Free services sleep after 15 minutes without visitors and have no disk, so the world model and uploads reset
+> when the service restarts. To keep data, switch to a paid plan and add the disk shown in `render.yaml`.
+
+### Docker
 ```bash
 docker build -t vora .
 docker run -p 8000:8000 -v vora-data:/var/data vora
 ```
-The image builds the web app and converts YOLOv8n to ONNX in a build stage. The server runs that model
-on OpenCV, without PyTorch, and peaks around 340 MB of memory.
-Data (database, frames, uploaded videos) lives in `/var/data`; mount a volume there to keep it.
+The image is built in three stages: the web app, a throwaway stage that converts YOLOv8n to ONNX with PyTorch,
+and a slim server with no PyTorch at all. Data lives in `/var/data`; the server runs as a non-root user and
+listens on `$PORT` when the host sets it.
 
-### Deploy for free: Render
-`render.yaml` is a Render Blueprint for a free Docker web service with HTTPS (so the live camera works).
-1. In the [Render dashboard](https://dashboard.render.com/blueprints) choose **New Blueprint Instance**.
-2. Connect GitHub and pick this repository, then apply. The first build takes about 10 minutes.
+### Performance
+Measured on CPU over the full flow (upload, live frames, exports, reset):
 
-The live demo at https://vora-9i32.onrender.com is deployed this way.
+| | PyTorch path (local) | ONNX path (deployed) |
+| :--- | ---: | ---: |
+| Peak memory | ~750 MB | **~340 MB** |
+| Live frame round trip | ~250 ms | **~65 ms** |
+| Startup | ~6 s | **~2 s** |
 
-On the free plan the service sleeps after 15 minutes without visitors and takes about a minute to wake.
-It has no disk, so the world model and uploaded videos reset whenever it restarts. To keep data, switch
-to a paid plan and add the disk shown in `render.yaml`.
-
-Running locally keeps the full PyTorch path: when no `yolov8n.onnx` is present, the detector uses Ultralytics.
-
-### Optional: vision-language models via Ollama
-Set `VWM_USE_VLM=true` in `.env`, make sure Ollama is running, then pull the models:
-```bash
-ollama pull moondream     # scene / room descriptions
-ollama pull gemma2:2b     # fallback for questions the built-in patterns don't cover
-```
+Locally VORA still uses PyTorch: when no `yolov8n.onnx` is present, the detector falls back to Ultralytics.
+Free hosts give only a fraction of a CPU, so expect the live demo to be slower than these numbers.
 
 ---
 
-## 📖 Complete Usage Guide
+## REST API
 
-### 1. Process a Video & Construct World Model
-```bash
-# Process a video file (automatically extracts frames and builds knowledge graph)
-python app.py --video data/videos/office_scene.mp4
+Full interactive docs are at `/docs`. The main endpoints:
 
-# For short or fast-moving test clips, process every single frame
-python app.py --video data/videos/test_clip.mp4 --every-frame
-
-# Reset existing world model database before processing
-python app.py --video data/videos/office_scene.mp4 --reset-db
-```
-
-### 2. Query the World Model via CLI
-```bash
-# Locate an object
-python app.py --query "Where is the laptop?"
-
-# Temporal change detection
-python app.py --query "What changed since frame 3?"
-
-# Category filtering
-python app.py --query "Find all electronic devices"
-
-# Temporal tracking
-python app.py --query "What happened to the water bottle?"
-```
-
-### 3. Run the web app and API
-```bash
-python app.py --api
-# Web app: http://localhost:8000   API docs: http://localhost:8000/docs
-```
-
-### 4. Develop the web app (hot reload)
-Keep the API running, then in a separate terminal:
-```bash
-cd frontend
-npm run dev
-# http://localhost:5173 (proxies /api to port 8000)
-```
-
-### 5. Launch the Streamlit Analytics Studio
-In a separate terminal:
-```bash
-streamlit run dashboard/dashboard.py
-# Studio available at: http://localhost:8501
-```
-
-### 6. Run Test Suite
-```bash
-pytest tests/ -v
-```
-
----
-
-## 📡 REST API Reference
-
-| HTTP Method | Endpoint Path | Description |
+| | Endpoint | What it does |
 | :--- | :--- | :--- |
-| `GET` | `/api/world/objects` | List all tracked objects with filter options (`status`, `room`, `class`) |
-| `GET` | `/api/world/objects/{id}` | Get detailed record, bbox, and belief state for a specific object |
-| `GET` | `/api/world/relationships` | Retrieve active spatial relationships in the scene graph |
-| `GET` | `/api/world/snapshot` | Complete JSON snapshot of the latest world state |
-| `GET` | `/api/world/model-json` | Formatted export of rooms, entities, and active topology |
-| `POST`| `/api/query/` | Execute natural language query (`{"question": "..."}`) |
-| `GET` | `/api/query/locate/{class}` | Direct query to locate all instances of a class |
-| `GET` | `/api/history/changes` | Temporal change log entries across frame ranges |
-| `GET` | `/api/frames/{id}/image` | Serve raw JPEG image for a given frame ID |
-| `GET` | `/api/stream/events` | Server-Sent Events (SSE) stream broadcasting real-time updates |
-| `GET` | `/api/system/health` | System health check and model availability |
-| `GET` | `/api/system/status` | What the server is doing: `idle`, a `video` job (with progress) or a `live` session |
-| `POST`| `/api/system/reset` | Clear the world model and saved frames |
-| `POST`| `/api/video/upload` | Upload a video (multipart `file`, `?reset_db=true`) and analyse it in the background |
-| `POST`| `/api/video/process-existing` | Analyse a video already in the videos folder (`?filename=`) |
-| `POST`| `/api/video/cancel` | Stop the running video job |
-| `POST`| `/api/live/start` | Start a live camera session (`{"reset_db": false}`), returns `session_id` |
-| `POST`| `/api/live/{session_id}/frame` | Analyse one JPEG frame (raw body); returns detections with normalised boxes |
-| `POST`| `/api/live/{session_id}/stop` | End the live session |
-| `GET` | `/api/system/stats` | Pipeline processing metrics and object counts |
+| `POST` | `/api/video/upload` | Upload a video (multipart `file`, `?reset_db=true`) and analyse it in the background |
+| `POST` | `/api/video/process-existing` | Analyse a video already on the server (`?filename=`) |
+| `POST` | `/api/video/cancel` | Stop the running video job |
+| `POST` | `/api/live/start` | Start a live session (`{"reset_db": false}`), returns `session_id` |
+| `POST` | `/api/live/{session_id}/frame` | Analyse one JPEG frame (raw body), returns normalised boxes |
+| `POST` | `/api/live/{session_id}/stop` | End the live session |
+| `GET` | `/api/world/objects` | Tracked objects (filter by `status`, `room`, `class`) |
+| `GET` | `/api/world/objects/{object_id}` | One object with its box, belief and history |
+| `GET` | `/api/world/relationships` | Active spatial relationships |
+| `GET` | `/api/world/snapshot` | The latest world state as JSON |
+| `POST` | `/api/query/` | Ask a question: `{"question": "..."}` |
+| `GET` | `/api/history/changes` | The change log across frame ranges |
+| `GET` | `/api/frames/{frame_id}/image` | A frame's JPEG |
+| `GET` | `/api/stream/events` | Server-Sent Events with live updates |
+| `GET` | `/api/system/status` | What the server is doing: `idle`, a `video` job with progress, or a `live` session |
+| `GET` | `/api/system/health` · `/stats` | Health check, pipeline metrics and object counts |
+| `POST` | `/api/system/reset` | Clear the world model and saved frames |
 
----
+## Configuration
 
-## ⚙️ Configuration Reference
+Set these as environment variables or in `.env` (see [`.env.example`](.env.example)):
 
-Configuration can be set via environment variables or a `.env` file:
-
-| Variable Name | Default | Description |
+| Variable | Default | |
 | :--- | :--- | :--- |
-| `VWM_USE_VLM` | `false` | Use Ollama vision/language models. `false` = YOLO only, no Ollama needed |
-| `VWM_VISION_MODEL` | `moondream` | Primary Ollama Vision LLM (`moondream`, `llava`) |
-| `VWM_LLM_MODEL` | `gemma2:2b` | Query intent classification model |
-| `VWM_OLLAMA_HOST` | `http://localhost:11434` | Ollama service endpoint |
-| `VWM_DB_PATH` | `data/world.db` | Path to persistent SQLite database |
-| `VWM_TARGET_FPS` | `2.0` | Target frame extraction rate |
-| `VWM_BBOX_IOU_THRESHOLD` | `0.40` | IoU threshold for object identity matching |
-| `VWM_LABEL_SIM_THRESHOLD` | `0.75` | Fuzzy label similarity threshold (RapidFuzz) |
-| `VWM_INITIAL_CONFIDENCE_SCALE` | `0.95` | Initial confidence factor for first detections |
-| `VWM_CONFIRMATION_BOOST` | `0.12` | Confidence increase per confirmed frame |
-| `VWM_BELIEF_DECAY_RATE` | `0.20` | Confidence decay per unseen frame |
-| `VWM_MIN_CONFIDENCE_FOR_UNCERTAIN` | `0.70` | Confidence threshold below which object is uncertain |
-| `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Confidence threshold below which object is evicted |
-| `VWM_API_HOST` | `127.0.0.1` | Address to listen on (`0.0.0.0` for your network) |
-| `VWM_API_PORT` | `8000` | Server port |
-| `VWM_CORS_ORIGINS` | `*` | Allowed origins, comma separated (only needed if the UI is hosted elsewhere) |
+| `VWM_USE_VLM` | `false` | Use Ollama models. `false` runs on YOLO only |
+| `VWM_API_HOST` / `VWM_API_PORT` | `127.0.0.1` / `8000` | Where the server listens |
 | `VWM_MAX_UPLOAD_MB` | `1024` | Largest video upload accepted |
+| `VWM_CORS_ORIGINS` | `*` | Allowed origins, comma separated |
+| `VWM_DB_PATH` | `data/world.db` | SQLite database |
+| `VWM_TARGET_FPS` | `2.0` | Frames analysed per second of video |
+| `VWM_BBOX_IOU_THRESHOLD` | `0.40` | Overlap needed to treat two boxes as the same object |
+| `VWM_LABEL_SIMILARITY_THRESHOLD` | `0.75` | Label similarity needed for a fuzzy match |
+| `VWM_CONFIRMATION_BOOST` | `0.12` | Confidence gained when an object is seen again |
+| `VWM_BELIEF_DECAY_RATE` | `0.20` | Confidence lost per frame an object isn't seen |
+| `VWM_MIN_CONFIDENCE_FOR_UNCERTAIN` | `0.70` | Below this an object is uncertain |
+| `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Below this an object is absent |
+| `VWM_VISION_MODEL` / `VWM_LLM_MODEL` | `moondream` / `gemma2:2b` | Ollama models, when enabled |
+| `VWM_YOLO_ONNX` | `yolov8n.onnx` | ONNX model to use; falls back to PyTorch if missing |
 
 ---
 
-## 🛡️ License
+## Project structure
 
-This project is licensed under the [MIT License](LICENSE).
+```
+VORA/
+├── app.py                  # Pipeline, CLI and server entry point
+├── config.py               # Settings (VWM_* environment variables)
+├── api/
+│   ├── endpoints.py        # REST, SSE and the web app
+│   └── runtime.py          # Shared models, video jobs and live sessions
+├── vision/
+│   ├── cv_detector.py      # YOLOv8: ONNX on OpenCV, or Ultralytics
+│   ├── scene_understanding.py, spatial_3d.py   # Spatial relations
+│   ├── embeddings.py       # Appearance fingerprints for re-identification
+│   └── detector.py, parser.py                  # Optional Ollama VLM
+├── world_model/
+│   ├── reconciler.py       # Identity matching and change detection
+│   ├── kalman_tracker.py   # Motion prediction
+│   ├── belief_manager.py   # Confidence and decay
+│   ├── updater.py          # Atomic writes
+│   ├── database.py         # SQLite schema and repositories
+│   └── query_engine.py     # Questions in plain English
+├── video/frame_reader.py   # Frame sampling
+├── visualization/          # Object graph and confidence chart exports
+├── frontend/               # React 19 + Vite + Tailwind web app
+├── dashboard/              # Streamlit analytics studio
+├── tests/
+├── Dockerfile, docker-entrypoint.sh, render.yaml
+└── requirements.txt, requirements-server.txt
+```
+
+<div align="center">
+<br/>
+Built by <a href="https://github.com/BLESSEDSAMUELES">BLESSEDSAMUELES</a> · <a href="https://vora-9i32.onrender.com">Try the live demo</a>
+</div>
