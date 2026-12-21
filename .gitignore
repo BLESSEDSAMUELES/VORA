@@ -142,3 +142,7 @@ desktop.ini
 !.vscode/launch.json
 !.vscode/extensions.json
 .idea/
+
+# Demo mode (VWM_MULTI_SESSION): per-visitor workspaces and the built sample
+data/sessions/
+data/sample/

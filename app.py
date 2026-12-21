@@ -73,8 +73,10 @@ class WorldModelPipeline:
     """
 
     def __init__(self, cv_detector: CVDetector | None = None,
-                 embedder: AppearanceEmbedder | None = None) -> None:
-        self.config = get_config()
+                 embedder: AppearanceEmbedder | None = None,
+                 config=None) -> None:
+        # A config can be passed in so each workspace has its own DB and frames folder.
+        self.config = config or get_config()
         self.use_vlm = self.config.use_vlm
         self.db     = WorldModelDB(self.config)
         self.db.initialize()

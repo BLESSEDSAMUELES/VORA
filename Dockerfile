@@ -51,6 +51,10 @@ COPY --from=model /model/yolov8n.onnx ./yolov8n.onnx
 RUN python -c "from vision.cv_detector import CVDetector; d = CVDetector(); \
 assert d.backend == 'onnx', 'YOLO ONNX model failed to load'"
 
+# Pre-analyse the sample clip; in demo mode every new visitor starts from a copy.
+RUN python -m api.sample samples/office_scene.mp4 /app/sample \
+ && test -f /app/sample/world.db
+
 RUN useradd --create-home --uid 1000 vora \
  && mkdir -p /var/data \
  && chown -R vora:vora /app /var/data \
@@ -62,7 +66,9 @@ ENV VWM_API_HOST=0.0.0.0 \
     VWM_USE_VLM=false \
     VWM_DB_PATH=/var/data/world.db \
     VWM_FRAMES_DIR=/var/data/frames \
-    VWM_VIDEOS_DIR=/var/data/videos
+    VWM_VIDEOS_DIR=/var/data/videos \
+    VWM_SESSIONS_DIR=/var/data/sessions \
+    VWM_SAMPLE_DIR=/app/sample
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \

@@ -29,11 +29,12 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from config import get_config
-from api.runtime import BusyError, Runtime
+from api.runtime import BusyError, RateLimited, Runtime
+from api.workspaces import COOKIE, ServerFull, WorkspaceManager, new_workspace_id, valid_workspace_id
 from world_model.alert_engine import AnomalyAlertEngine, RestrictedZone
 from world_model.database import WorldModelDB
 from world_model.query_engine import QueryEngine
@@ -71,20 +72,41 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Initialize DB, query engine, and alert engine
-    db = WorldModelDB(config)
-    db.initialize()
-    engine = QueryEngine(db, config)
-    alert_engine = AnomalyAlertEngine()
-    runtime      = Runtime(config)
-    runtime.warm_up()
+    # One workspace locally; one per visitor when VWM_MULTI_SESSION=true.
+    manager = WorkspaceManager(config)
+    manager.warm_up()
+    app.state.config  = config
+    app.state.manager = manager
 
-    # Attach to app state for access in routes
-    app.state.db           = db
-    app.state.engine       = engine
-    app.state.config       = config
-    app.state.alert_engine = alert_engine
-    app.state.runtime      = runtime
+    @app.middleware("http")
+    async def attach_workspace(request: Request, call_next):
+        """Pick this request's workspace from the vora_ws cookie (issuing one if needed)."""
+        path = request.url.path
+        issued = None
+        wid = None
+        if manager.multi:
+            wid = request.cookies.get(COOKIE)
+            if not valid_workspace_id(wid):
+                wid = issued = new_workspace_id()
+        # Health checks from the host carry no cookie: answer without making a workspace.
+        is_probe = path == "/api/system/health" and (issued is not None)
+        if path.startswith("/api/"):
+            try:
+                request.state.ws = await asyncio.to_thread(
+                    manager.get, wid, _client_ip(request), not is_probe,
+                )
+            except RateLimited as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=429)
+            except ServerFull as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=503)
+        response = await call_next(request)
+        if issued and not is_probe:
+            secure = (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
+            response.set_cookie(
+                COOKIE, issued, max_age=7 * 24 * 3600, httponly=True,
+                samesite="lax", secure=secure, path="/",
+            )
+        return response
 
     # Register routers
     app.include_router(world_router,   prefix="/api/world",         tags=["World Model"])
@@ -98,30 +120,6 @@ def create_app() -> FastAPI:
     app.include_router(actions_router, prefix="/api/actions",       tags=["Actions"])
     app.include_router(alerts_router,  prefix="/api/alerts",        tags=["Alerts"])
     app.include_router(live_router,    prefix="/api/live",          tags=["Live Camera"])
-
-    # Attach state to routers
-    world_router.db         = db
-    world_router.engine     = engine
-    query_router.db         = db
-    query_router.engine     = engine
-    history_router.db       = db
-    actions_router.db       = db
-    alerts_router.db        = db
-    alerts_router.engine    = alert_engine
-    system_router.config    = config
-    system_router.db        = db
-    stream_router.db        = db
-    stream_router.config    = config
-    stream_router.alert_engine = alert_engine
-    frames_router.config    = config
-    frames_router.db        = db
-    video_router.config     = config
-    video_router.db         = db
-    video_router.runtime    = runtime
-    system_router.runtime   = runtime
-    live_router.runtime     = runtime
-    viz_router.config       = config
-    viz_router.db           = db
 
     _mount_frontend(app)
     return app
@@ -199,17 +197,34 @@ alerts_router  = APIRouter()
 live_router    = APIRouter()
 
 
+def _ws(request: Request) -> Runtime:
+    """The caller's workspace (attached by the middleware in create_app)."""
+    ws = getattr(request.state, "ws", None)
+    if ws is None:
+        raise HTTPException(status_code=400, detail="No session. Reload the page to start one.")
+    return ws
+
+
+def _client_ip(request: Request) -> str:
+    """Client address, taking the first hop of X-Forwarded-For behind a proxy (Render)."""
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
 # -----------
 # World Model
 # -----------
 
 @world_router.get("/objects", summary="List all objects in world model")
 async def list_objects(
+    request: Request,
     status: Optional[str] = Query(None, description="Filter by status: present|absent|uncertain"),
     room:   Optional[str] = Query(None, description="Filter by room name"),
     cls:    Optional[str] = Query(None, description="Filter by class name"),
 ):
-    db: WorldModelDB = world_router.db
+    db: WorldModelDB = _ws(request).db
     if cls:
         rows = db.objects.find_by_class(cls, status or "present")
     elif room:
@@ -229,8 +244,8 @@ async def list_objects(
 
 
 @world_router.get("/objects/{object_id}", summary="Get a specific object")
-async def get_object(object_id: str):
-    db: WorldModelDB = world_router.db
+async def get_object(request: Request, object_id: str):
+    db: WorldModelDB = _ws(request).db
     row = db.objects.get_by_id(object_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"Object {object_id} not found")
@@ -238,22 +253,22 @@ async def get_object(object_id: str):
 
 
 @world_router.get("/rooms", summary="List all rooms")
-async def list_rooms():
-    db: WorldModelDB = world_router.db
+async def list_rooms(request: Request):
+    db: WorldModelDB = _ws(request).db
     rooms = db.rooms.list_all()
     return {"rooms": rooms, "count": len(rooms)}
 
 
 @world_router.get("/relationships", summary="List all active relationships")
-async def list_relationships():
-    db: WorldModelDB = world_router.db
+async def list_relationships(request: Request):
+    db: WorldModelDB = _ws(request).db
     rels = db.relationships.list_active()
     return {"relationships": rels, "count": len(rels)}
 
 
 @world_router.get("/snapshot", summary="Get latest world state snapshot")
-async def get_snapshot():
-    db: WorldModelDB = world_router.db
+async def get_snapshot(request: Request):
+    db: WorldModelDB = _ws(request).db
     snapshot = db.world_state.get_latest()
     if not snapshot:
         return {"message": "No snapshots yet", "snapshot": None}
@@ -261,8 +276,8 @@ async def get_snapshot():
 
 
 @world_router.get("/snapshot/{frame_id}", summary="Get world state at a specific frame")
-async def get_snapshot_at(frame_id: int):
-    db: WorldModelDB = world_router.db
+async def get_snapshot_at(request: Request, frame_id: int):
+    db: WorldModelDB = _ws(request).db
     snapshot = db.world_state.get_at_frame(frame_id)
     if not snapshot:
         raise HTTPException(status_code=404, detail=f"No snapshot at or before frame {frame_id}")
@@ -270,8 +285,8 @@ async def get_snapshot_at(frame_id: int):
 
 
 @world_router.get("/beliefs", summary="Get belief/confidence state for all objects")
-async def list_beliefs():
-    db: WorldModelDB = world_router.db
+async def list_beliefs(request: Request):
+    db: WorldModelDB = _ws(request).db
     with db.get_manager()._sync_connection() as conn:
         rows = conn.execute(
             """
@@ -289,9 +304,9 @@ async def list_beliefs():
 # -----------
 
 @query_router.post("/", response_model=QueryResponse, summary="Query the world model")
-async def query_world(request: QueryRequest):
-    engine: QueryEngine = query_router.engine
-    result = engine.query(request.question)
+async def query_world(body: QueryRequest, request: Request):
+    engine: QueryEngine = _ws(request).query_engine
+    result = engine.query(body.question)
     return QueryResponse(
         question=result.query,
         intent=result.query_type,
@@ -304,15 +319,15 @@ async def query_world(request: QueryRequest):
 
 
 @query_router.get("/locate/{class_name}", summary="Locate a specific object class")
-async def locate_object(class_name: str):
-    engine: QueryEngine = query_router.engine
+async def locate_object(request: Request, class_name: str):
+    engine: QueryEngine = _ws(request).query_engine
     result = engine.query(f"Where is the {class_name}?")
     return result.model_dump()
 
 
 @query_router.get("/count/{class_name}", summary="Count objects of a class")
-async def count_objects(class_name: str):
-    engine: QueryEngine = query_router.engine
+async def count_objects(request: Request, class_name: str):
+    engine: QueryEngine = _ws(request).query_engine
     result = engine.query(f"How many {class_name}s are visible?")
     return {"class": class_name, "count": result.object_count, "answer": result.natural_answer}
 
@@ -322,8 +337,8 @@ async def count_objects(class_name: str):
 # -----------
 
 @history_router.get("/frames", summary="List all processed frames")
-async def list_frames():
-    db: WorldModelDB = history_router.db
+async def list_frames(request: Request):
+    db: WorldModelDB = _ws(request).db
     with db.get_manager()._sync_connection() as conn:
         rows = conn.execute(
             "SELECT frame_id, timestamp_s, processed_at, object_count, processing_time_ms FROM frames ORDER BY frame_id"
@@ -332,15 +347,15 @@ async def list_frames():
 
 
 @history_router.get("/changes", summary="Get change history")
-async def get_changes(since_frame: int = Query(0, description="Get changes after this frame")):
-    db: WorldModelDB = history_router.db
+async def get_changes(request: Request, since_frame: int = Query(0, description="Get changes after this frame")):
+    db: WorldModelDB = _ws(request).db
     entries = db.history.since_frame(since_frame)
     return {"changes": entries, "count": len(entries)}
 
 
 @history_router.get("/object/{object_id}", summary="Get history for a specific object")
-async def get_object_history(object_id: str):
-    db: WorldModelDB = history_router.db
+async def get_object_history(request: Request, object_id: str):
+    db: WorldModelDB = _ws(request).db
     entries = db.history.for_object(object_id)
     return {"object_id": object_id, "history": entries, "count": len(entries)}
 
@@ -350,29 +365,29 @@ async def get_object_history(object_id: str):
 # -----------
 
 @actions_router.get("/list", summary="List recent human-object interactions and actions")
-async def list_actions(limit: int = Query(50, description="Max actions to return")):
-    db: WorldModelDB = actions_router.db
+async def list_actions(request: Request, limit: int = Query(50, description="Max actions to return")):
+    db: WorldModelDB = _ws(request).db
     rows = db.actions.list_all(limit=limit)
     return {"actions": rows, "count": len(rows)}
 
 
 @actions_router.get("/target/{target_id}", summary="Get actions for a target object")
-async def get_target_actions(target_id: str):
-    db: WorldModelDB = actions_router.db
+async def get_target_actions(request: Request, target_id: str):
+    db: WorldModelDB = _ws(request).db
     rows = db.actions.get_for_target(target_id)
     return {"target_id": target_id, "actions": rows, "count": len(rows)}
 
 
 @actions_router.get("/actor/{actor_id}", summary="Get actions for an actor")
-async def get_actor_actions(actor_id: str):
-    db: WorldModelDB = actions_router.db
+async def get_actor_actions(request: Request, actor_id: str):
+    db: WorldModelDB = _ws(request).db
     rows = db.actions.get_for_actor(actor_id)
     return {"actor_id": actor_id, "actions": rows, "count": len(rows)}
 
 
 @actions_router.get("/frame/{frame_id}", summary="Get actions at a specific frame")
-async def get_frame_actions(frame_id: int):
-    db: WorldModelDB = actions_router.db
+async def get_frame_actions(request: Request, frame_id: int):
+    db: WorldModelDB = _ws(request).db
     rows = db.actions.get_for_frame(frame_id)
     return {"frame_id": frame_id, "actions": rows, "count": len(rows)}
 
@@ -391,28 +406,28 @@ class ZoneCreateRequest(BaseModel):
 
 
 @alerts_router.get("/recent", summary="List recent security & anomaly alerts")
-async def list_alerts(limit: int = Query(50, description="Max alerts to retrieve")):
-    engine: AnomalyAlertEngine = alerts_router.engine
+async def list_alerts(request: Request, limit: int = Query(50, description="Max alerts to retrieve")):
+    engine: AnomalyAlertEngine = _ws(request).alert_engine
     alerts = engine.get_recent_alerts(limit=limit)
     return {"alerts": [a.model_dump() for a in alerts], "count": len(alerts)}
 
 
 @alerts_router.post("/zones", summary="Create a restricted zone boundary")
-async def create_restricted_zone(req: ZoneCreateRequest):
-    engine: AnomalyAlertEngine = alerts_router.engine
+async def create_restricted_zone(request: Request, req: ZoneCreateRequest):
+    engine: AnomalyAlertEngine = _ws(request).alert_engine
     engine.add_restricted_zone(name=req.name, x1=req.x1, y1=req.y1, x2=req.x2, y2=req.y2, severity=req.severity)
     return {"success": True, "zone": req.model_dump()}
 
 
 @alerts_router.get("/zones", summary="List configured restricted zones")
-async def list_restricted_zones():
-    engine: AnomalyAlertEngine = alerts_router.engine
+async def list_restricted_zones(request: Request):
+    engine: AnomalyAlertEngine = _ws(request).alert_engine
     return {"zones": [z.model_dump() for z in engine.restricted_zones], "count": len(engine.restricted_zones)}
 
 
 @alerts_router.post("/clear", summary="Clear alerts history")
-async def clear_alerts():
-    engine: AnomalyAlertEngine = alerts_router.engine
+async def clear_alerts(request: Request):
+    engine: AnomalyAlertEngine = _ws(request).alert_engine
     engine.clear()
     return {"success": True}
 
@@ -422,35 +437,40 @@ async def clear_alerts():
 # -----------
 
 @system_router.get("/health", summary="Health check")
-async def health():
-    db: WorldModelDB = system_router.db
+async def health(request: Request):
+    ws = getattr(request.state, "ws", None)
+    if ws is None:   # the host's health probe (no session cookie)
+        return {"status": "ok", "latest_frame": 0, "objects_present": 0}
+    db: WorldModelDB = ws.db
     frame_row = db.frames.get_latest()
     obj_count = len(db.objects.list_present())
-    return {
+    body = {
         "status":        "ok",
         "latest_frame":  frame_row["frame_id"] if frame_row else 0,
         "objects_present": obj_count,
-        "db_path":       str(system_router.config.db_path),
     }
+    if not ws.private:   # don't reveal server paths on the public demo
+        body["db_path"] = str(ws.config.db_path)
+    return body
 
 
 @system_router.get("/status", summary="Processing status: idle, video job or live session")
-async def runtime_status():
-    return system_router.runtime.status()
+async def runtime_status(request: Request):
+    return _ws(request).status()
 
 
 @system_router.post("/reset", summary="Clear the world model and all saved frames")
-async def reset_world():
+async def reset_world(request: Request):
     try:
-        await asyncio.to_thread(system_router.runtime.reset)
+        await asyncio.to_thread(_ws(request).reset)
     except BusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"success": True}
 
 
 @system_router.get("/stats", summary="Processing statistics")
-async def get_stats():
-    db: WorldModelDB = system_router.db
+async def get_stats(request: Request):
+    db: WorldModelDB = _ws(request).db
     with db.get_manager()._sync_connection() as conn:
         frames_count = conn.execute("SELECT COUNT(*) as c FROM frames").fetchone()["c"]
         obj_count    = conn.execute("SELECT COUNT(*) as c FROM objects").fetchone()["c"]
@@ -482,7 +502,7 @@ async def sse_events(request: Request):
       - object_changed    : individual state-change history entries
       - pipeline_stage    : active pipeline stage (best-effort)
     """
-    db: WorldModelDB = stream_router.db
+    db: WorldModelDB = _ws(request).db
 
     async def event_generator() -> AsyncGenerator[str, None]:
         last_frame_id = -1
@@ -542,7 +562,7 @@ async def sse_events(request: Request):
                             yield _sse("object_changed", dict(c))
 
                     # ── alert events ──
-                    alert_eng: Optional[AnomalyAlertEngine] = getattr(stream_router, "alert_engine", None)
+                    alert_eng: Optional[AnomalyAlertEngine] = _ws(request).alert_engine
                     if alert_eng:
                         recent_alerts = alert_eng.get_recent_alerts(limit=10)
                         for a in recent_alerts:
@@ -581,12 +601,12 @@ def _sse(event: str, data: Any) -> str:
 # ---------------------------------------------------------------------------
 
 @frames_router.get("/{frame_id}/image", summary="Serve a saved frame JPEG")
-async def get_frame_image(frame_id: int):
+async def get_frame_image(request: Request, frame_id: int):
     """
     Returns the saved JPEG image for a given frame_id.
     FrameReader saves frames as: data/frames/frame_{id:04d}_t{ts:.1f}s.jpg
     """
-    config = frames_router.config
+    config = _ws(request).config
     frames_dir: Path = config.frames_dir
 
     # FrameReader names files: frame_0001_t0.0s.jpg — glob to find any timestamp
@@ -603,18 +623,18 @@ async def get_frame_image(frame_id: int):
     return FileResponse(
         path=str(matches[0]),
         media_type="image/jpeg",
-        headers={"Cache-Control": "max-age=3600"},
+        headers={"Cache-Control": "no-cache"},   # ids restart after Clear, so always revalidate
     )
 
 
 @frames_router.get("/{frame_id}/detections", summary="Per-frame YOLO detections with bounding boxes")
-async def get_frame_detections(frame_id: int):
+async def get_frame_detections(request: Request, frame_id: int):
     """
     Returns all object detections recorded for a specific frame,
     including class names, confidence, and bounding box pixel coordinates.
     These come from the observations table which stores raw per-frame evidence.
     """
-    db: WorldModelDB = frames_router.db
+    db: WorldModelDB = _ws(request).db
     with db.get_manager()._sync_connection() as conn:
         rows = conn.execute(
             """
@@ -657,7 +677,7 @@ async def get_frame_detections(frame_id: int):
 
 
 @frames_router.get("/{frame_id}/annotated", summary="Frame JPEG with bounding boxes drawn by OpenCV")
-async def get_annotated_frame(frame_id: int):
+async def get_annotated_frame(request: Request, frame_id: int):
     """
     Returns a JPEG image of the frame with bounding boxes and labels
     drawn using OpenCV — useful for visual debugging and the live frontend overlay.
@@ -667,7 +687,7 @@ async def get_annotated_frame(frame_id: int):
     import json as _json
     from fastapi.responses import Response
 
-    config = frames_router.config
+    config = _ws(request).config
     frames_dir: Path = config.frames_dir
 
     matches = list(frames_dir.glob(f"frame_{frame_id:04d}_t*.jpg"))
@@ -684,7 +704,7 @@ async def get_annotated_frame(frame_id: int):
     h, w = img.shape[:2]
 
     # Fetch detections from DB
-    db: WorldModelDB = frames_router.db
+    db: WorldModelDB = _ws(request).db
     with db.get_manager()._sync_connection() as conn:
         rows = conn.execute(
             "SELECT class, confidence, bbox FROM observations WHERE frame_id = ? ORDER BY confidence DESC",
@@ -750,9 +770,9 @@ async def get_annotated_frame(frame_id: int):
 
 
 @frames_router.get("/latest/image", summary="Serve the most recently saved frame JPEG")
-async def get_latest_frame_image():
+async def get_latest_frame_image(request: Request):
     """Returns the JPEG of the highest-numbered saved frame."""
-    config = frames_router.config
+    config = _ws(request).config
     frames_dir: Path = config.frames_dir
     all_frames = sorted(frames_dir.glob("frame_*.jpg"))
     if not all_frames:
@@ -769,12 +789,12 @@ async def get_latest_frame_image():
 # ---------------------------------------------------------------------------
 
 @world_router.get("/model-json", summary="Full world model as formatted JSON")
-async def get_model_json():
+async def get_model_json(request: Request):
     """
     Returns the complete world model as a structured JSON object.
     Suitable for the JSON viewer panel in the React frontend.
     """
-    db: WorldModelDB = world_router.db
+    db: WorldModelDB = _ws(request).db
     objects = db.objects.list_all()
     rels    = db.relationships.list_active()
     rooms   = db.rooms.list_all()
@@ -817,11 +837,12 @@ def _safe_video_name(name: str) -> str:
 
 @video_router.post("/upload", summary="Upload a video and process it into the world model")
 async def upload_video(
+    request: Request,
     file: UploadFile = File(...),
     reset_db: bool = Query(True, description="Start a fresh world model for this video"),
 ):
-    config = video_router.config
-    runtime: Runtime = video_router.runtime
+    config = _ws(request).config
+    runtime: Runtime = _ws(request)
 
     safe = _safe_video_name(file.filename)
     ext = Path(safe).suffix
@@ -833,6 +854,12 @@ async def upload_video(
     status = runtime.status()
     if status["mode"] != "idle":
         raise HTTPException(status_code=409, detail="Busy: finish the current video or live session first.")
+    manager: WorkspaceManager = request.app.state.manager
+    if not manager.can_upload(_client_ip(request)):
+        raise HTTPException(
+            status_code=429,
+            detail=f"Upload limit reached ({config.uploads_per_hour} videos an hour). Try again later.",
+        )
 
     config.videos_dir.mkdir(parents=True, exist_ok=True)
     destination = config.videos_dir / safe
@@ -855,21 +882,33 @@ async def upload_video(
     import cv2
     cap = cv2.VideoCapture(str(destination))
     ok = cap.isOpened() and cap.read()[0]
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
     cap.release()
     if not ok:
         destination.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="The file could not be read as a video.")
+    duration = frame_count / fps if fps > 0 else 0
+    if config.max_video_seconds and duration > config.max_video_seconds:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=(f"This video is {duration:.0f} seconds long. The demo accepts videos up to "
+                    f"{config.max_video_seconds:.0f} seconds; trim it and try again."),
+        )
 
     try:
         job = runtime.start_video_job(destination, display_name=file.filename or safe, reset=reset_db)
     except BusyError as exc:
+        destination.unlink(missing_ok=True)
         raise HTTPException(status_code=409, detail=str(exc))
+    manager.record_upload(_client_ip(request))
     return {"status": "processing_started", "job_id": job.job_id, "filename": destination.name}
 
 
 @video_router.get("/list", summary="List video files already on the server")
-async def list_videos():
-    config = video_router.config
+async def list_videos(request: Request):
+    config = _ws(request).config
     if not config.videos_dir.exists():
         return {"videos": [], "count": 0}
     files = []
@@ -887,23 +926,24 @@ async def list_videos():
 
 @video_router.post("/process-existing", summary="Process a video already on the server")
 async def process_existing_video(
+    request: Request,
     filename: str = Query(..., description="File name in the videos folder"),
     reset_db: bool = Query(True),
 ):
-    config = video_router.config
+    config = _ws(request).config
     target_path = (config.videos_dir / Path(filename).name)
     if not target_path.is_file():
         raise HTTPException(status_code=404, detail=f"Video '{filename}' not found")
     try:
-        job = video_router.runtime.start_video_job(target_path, display_name=target_path.name, reset=reset_db)
+        job = _ws(request).start_video_job(target_path, display_name=target_path.name, reset=reset_db)
     except BusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"status": "processing_started", "job_id": job.job_id, "filename": target_path.name}
 
 
 @video_router.post("/cancel", summary="Cancel the running video job")
-async def cancel_video_job():
-    if not video_router.runtime.cancel_job():
+async def cancel_video_job(request: Request):
+    if not _ws(request).cancel_job():
         raise HTTPException(status_code=409, detail="No video is being processed.")
     return {"success": True}
 
@@ -917,8 +957,8 @@ class LiveStartRequest(BaseModel):
 
 
 @live_router.post("/start", summary="Start a live camera session")
-async def live_start(req: LiveStartRequest | None = None):
-    runtime: Runtime = live_router.runtime
+async def live_start(request: Request, req: LiveStartRequest | None = None):
+    runtime: Runtime = _ws(request)
     try:
         if req and req.reset_db:
             await asyncio.to_thread(runtime.reset)
@@ -936,16 +976,18 @@ async def live_frame(session_id: str, request: Request):
     if len(body) > 8 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Frame too large")
     try:
-        return await asyncio.to_thread(live_router.runtime.process_live_frame, session_id, body)
+        return await asyncio.to_thread(_ws(request).process_live_frame, session_id, body)
     except LookupError as exc:
         raise HTTPException(status_code=410, detail=str(exc))
+    except RateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @live_router.post("/{session_id}/stop", summary="Stop a live camera session")
-async def live_stop(session_id: str):
-    result = await asyncio.to_thread(live_router.runtime.stop_live, session_id)
+async def live_stop(request: Request, session_id: str):
+    result = await asyncio.to_thread(_ws(request).stop_live, session_id)
     return {"success": True, "session": result}
 
 
@@ -954,9 +996,9 @@ async def live_stop(session_id: str):
 # ---------------------------------------------------------------------------
 
 @viz_router.get("/export-graph", summary="Export interactive HTML knowledge graph")
-async def export_graph():
-    config = viz_router.config
-    db = viz_router.db
+async def export_graph(request: Request):
+    config = _ws(request).config
+    db = _ws(request).db
     exporter = WorldGraphExporter(db)
     html_path = config.frames_dir.parent / "world_graph.html"
     exporter.export_html(html_path)
@@ -968,9 +1010,9 @@ async def export_graph():
 
 
 @viz_router.get("/timeline-image", summary="Export confidence trajectory chart")
-async def export_timeline():
-    config = viz_router.config
-    db = viz_router.db
+async def export_timeline(request: Request):
+    config = _ws(request).config
+    db = _ws(request).db
     plotter = TimelinePlotter(db)
     img_path = config.frames_dir.parent / "confidence_timeline.png"
     plotter.plot_confidence_trajectories(img_path)

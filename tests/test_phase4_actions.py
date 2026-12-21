@@ -362,10 +362,8 @@ def test_query_engine_causal_reasoning(temp_db: WorldModelDB):
 
 def test_actions_api_endpoints(temp_db: WorldModelDB):
     app = create_app()
-    # Substitute db on app state and routers
-    app.state.db = temp_db
-    from api.endpoints import actions_router
-    actions_router.db = temp_db
+    # Point the app's (single, local) workspace at the test database
+    app.state.manager.get(None).db = temp_db
 
     temp_db.rooms.upsert("Lab", "lab", frame_id=1)
     temp_db.objects.upsert(object_id="p_api", class_name="Person", label="Person", frame_id=1)

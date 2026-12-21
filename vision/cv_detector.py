@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -128,6 +129,8 @@ class CVDetector:
         self._input_size = 640
         self._available = False
         self.backend = "none"
+        # One detector is shared by every workspace; the networks aren't thread-safe.
+        self._lock = threading.Lock()
 
         # Prefer an exported ONNX model when present: it runs on OpenCV alone,
         # without PyTorch, which keeps memory low enough for small servers.
@@ -151,6 +154,10 @@ class CVDetector:
         """
         if not self._available:
             return []
+        with self._lock:
+            return self._detect_locked(image)
+
+    def _detect_locked(self, image: Image.Image) -> List[CVDetection]:
         if self._net is not None:
             return self._detect_onnx(image)
 

@@ -1,9 +1,9 @@
 """
-api/runtime.py — Shared processing runtime for the API server
+api/runtime.py — Processing runtime for one world model (a "workspace")
 
 WHY THIS EXISTS:
-    The API needs one place that owns the (expensive) pipeline so YOLO is
-    loaded once, and that serialises every write to the world model:
+    Each workspace owns one world model (SQLite DB + saved frames) and the
+    pipeline that writes into it, and serialises every write to it:
 
     - Background video jobs (upload / re-process an existing file) with
       progress, cancel and error reporting.
@@ -11,8 +11,11 @@ WHY THIS EXISTS:
       gets detections back for its overlay, while each frame is also written
       into the world model like a video frame.
 
-    Only one thing writes at a time: a video job and a live session cannot
-    run together, and live frames are processed one by one under a lock.
+    Within a workspace only one thing writes at a time: a video job and a live
+    session cannot run together, and live frames are processed one by one.
+
+    The heavy models (YOLO, appearance embedder) live in SharedModels and are
+    loaded once for all workspaces; see api/workspaces.py.
 """
 
 from __future__ import annotations
@@ -35,6 +38,34 @@ class BusyError(RuntimeError):
     """Raised when the runtime is busy with another kind of work."""
 
 
+class RateLimited(RuntimeError):
+    """Raised when a client sends work faster than allowed."""
+
+
+class SharedModels:
+    """YOLO and the appearance embedder, loaded once and shared by every workspace."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.cv_detector = None
+        self.embedder = None
+
+    @property
+    def loaded(self) -> bool:
+        return self.cv_detector is not None
+
+    def get(self):
+        with self._lock:
+            if self.cv_detector is None:
+                from vision.cv_detector import CVDetector
+                from vision.embeddings import AppearanceEmbedder
+                logger.info("Loading models (YOLO, appearance embedder)...")
+                embedder = AppearanceEmbedder()
+                self.cv_detector = CVDetector()
+                self.embedder = embedder
+            return self.cv_detector, self.embedder
+
+
 @dataclass
 class VideoJob:
     job_id:      str
@@ -55,23 +86,49 @@ class VideoJob:
 
 @dataclass
 class LiveSession:
-    session_id:   str
-    started_at:   float
-    base_ts:      float                   # timestamp offset so live time continues the timeline
-    frames:       int = 0
-    total_ms:     float = 0.0
-    last_frame:   Optional[int] = None
-    last_seen_at: float = field(default_factory=time.time)
+    session_id:    str
+    started_at:    float
+    base_ts:       float                  # timestamp offset so live time continues the timeline
+    frames:        int = 0
+    total_ms:      float = 0.0
+    last_frame:    Optional[int] = None
+    last_seen_at:  float = field(default_factory=time.time)
+    last_frame_at: float = 0.0
 
 
 class Runtime:
-    """Owns the pipeline and coordinates video jobs and live sessions."""
+    """Owns one world model and coordinates its video jobs and live sessions."""
 
     # A live session with no frames for this long is treated as abandoned.
     LIVE_IDLE_TIMEOUT_S = 30.0
 
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self,
+        config: Any,
+        models: Optional[SharedModels] = None,
+        job_slots: Optional[threading.Semaphore] = None,
+        live_slots: Optional[threading.Semaphore] = None,
+        private: bool = False,
+        reap_idle_live=None,
+    ) -> None:
+        from world_model.database import WorldModelDB
+        from world_model.query_engine import QueryEngine
+
         self.config = config
+        self.models = models or SharedModels()
+        self.private = private                     # one visitor's workspace (public demo)
+        self._job_slots = job_slots                 # shared across workspaces
+        self._live_slots = live_slots
+        self._live_has_slot = False
+        # Frees camera slots held by abandoned sessions in *other* workspaces.
+        self._reap_idle_live = reap_idle_live
+
+        # Readers use their own DB handle, so pages load before the models do.
+        self.db = WorldModelDB(config)
+        self.db.initialize()
+        self.query_engine = QueryEngine(self.db, config)
+        self._alert_engine = None
+
         self._pipeline = None
         self._pipeline_lock = threading.Lock()     # guards pipeline creation
         self._work_lock = threading.Lock()         # one frame / job at a time
@@ -79,6 +136,7 @@ class Runtime:
         self._job: Optional[VideoJob] = None
         self._cancel = threading.Event()
         self._live: Optional[LiveSession] = None
+        self.last_used = time.time()
 
     # ------------------------------------------------------------------
     # Pipeline
@@ -89,26 +147,43 @@ class Runtime:
         with self._pipeline_lock:
             if self._pipeline is None:
                 from app import WorldModelPipeline
-                logger.info("Loading processing pipeline (YOLO)...")
-                self._pipeline = WorldModelPipeline()
+                cv_detector, embedder = self.models.get()
+                self._pipeline = WorldModelPipeline(
+                    cv_detector=cv_detector, embedder=embedder, config=self.config,
+                )
             return self._pipeline
-
-    def warm_up(self) -> None:
-        """Load models in the background so the first request is fast."""
-        threading.Thread(target=lambda: self.pipeline, daemon=True, name="vora-warmup").start()
 
     @property
     def ready(self) -> bool:
-        return self._pipeline is not None
+        return self.models.loaded
+
+    @property
+    def alert_engine(self):
+        if self._alert_engine is None:
+            from world_model.alert_engine import AnomalyAlertEngine
+            self._alert_engine = AnomalyAlertEngine()
+        return self._alert_engine
 
     def _rebuild_pipeline(self) -> None:
         """Fresh stateful components (reconciler, trackers) keeping loaded models."""
-        from app import WorldModelPipeline
-        old = self.pipeline
         with self._pipeline_lock:
-            self._pipeline = WorldModelPipeline(
-                cv_detector=old.cv_detector, embedder=old.embedder,
-            )
+            self._pipeline = None
+
+    def touch(self) -> None:
+        self.last_used = time.time()
+
+    @property
+    def busy(self) -> bool:
+        with self._state_lock:
+            self._expire_idle_live()
+            return self._busy_with_job() or self._live is not None
+
+    def close(self) -> None:
+        """Stop work and release shared slots before the workspace is deleted."""
+        self._cancel.set()
+        with self._state_lock:
+            self._live = None
+            self._release_live_slot()
 
     # ------------------------------------------------------------------
     # Status
@@ -140,6 +215,11 @@ class Runtime:
             "mode":        mode,
             "ready":       self.ready,
             "vlm_enabled": bool(self.config.use_vlm),
+            "private":     self.private,
+            "limits": {
+                "max_video_seconds": self.config.max_video_seconds or None,
+                "max_upload_mb":     self.config.max_upload_mb,
+            },
             "job":         job,
             "live":        live,
         }
@@ -151,6 +231,18 @@ class Runtime:
     # Reset
     # ------------------------------------------------------------------
 
+    def _clear_locked(self) -> None:
+        """Empty the DB and saved frames (caller holds _work_lock)."""
+        self.db.reset()
+        frames_dir: Path = self.config.frames_dir
+        if frames_dir.exists():
+            for p in frames_dir.glob("frame_*.jpg"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        self._rebuild_pipeline()
+
     def reset(self) -> None:
         """Clear the world model and saved frames."""
         with self._state_lock:
@@ -159,16 +251,8 @@ class Runtime:
             if self._live:
                 raise BusyError("A live session is running. Stop it before resetting.")
         with self._work_lock:
-            self.pipeline.db.reset()
-            frames_dir: Path = self.config.frames_dir
-            if frames_dir.exists():
-                for p in frames_dir.glob("frame_*.jpg"):
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-            self._rebuild_pipeline()
-        logger.info("World model reset")
+            self._clear_locked()
+        logger.info("World model reset (%s)", self.config.db_path)
 
     # ------------------------------------------------------------------
     # Video jobs
@@ -180,6 +264,10 @@ class Runtime:
                 raise BusyError("Another video is already being processed.")
             if self._live:
                 raise BusyError("Stop the live camera session before processing a video.")
+            if self._job_slots is not None and not self._job_slots.acquire(blocking=False):
+                raise BusyError(
+                    "The server is busy with other visitors' videos. Try again in a minute."
+                )
             job = VideoJob(job_id=uuid.uuid4().hex[:12], filename=display_name)
             self._job = job
             self._cancel.clear()
@@ -201,13 +289,7 @@ class Runtime:
         try:
             if reset:
                 with self._work_lock:
-                    self.pipeline.db.reset()
-                    for p in self.config.frames_dir.glob("frame_*.jpg"):
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-                    self._rebuild_pipeline()
+                    self._clear_locked()
 
             with self._state_lock:
                 job.status = "running"
@@ -239,26 +321,53 @@ class Runtime:
         finally:
             with self._state_lock:
                 job.finished_at = time.time()
+            if self._job_slots is not None:
+                self._job_slots.release()
+            if self.private:
+                # Public demo: frames are kept, the uploaded video isn't needed any more.
+                try:
+                    Path(video_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Live camera
     # ------------------------------------------------------------------
+
+    def _release_live_slot(self) -> None:
+        """Called under _state_lock."""
+        if self._live_has_slot and self._live_slots is not None:
+            self._live_slots.release()
+        self._live_has_slot = False
 
     def _expire_idle_live(self) -> None:
         """Drop a live session whose client went away (called under _state_lock)."""
         if self._live and time.time() - self._live.last_seen_at > self.LIVE_IDLE_TIMEOUT_S:
             logger.info("Live session %s timed out", self._live.session_id)
             self._live = None
+            self._release_live_slot()
+
+    def expire_idle_live(self) -> None:
+        with self._state_lock:
+            self._expire_idle_live()
 
     def start_live(self) -> LiveSession:
+        if self._reap_idle_live is not None:
+            self._reap_idle_live()      # outside our lock: it takes other workspaces' locks
         with self._state_lock:
             self._expire_idle_live()
             if self._busy_with_job():
                 raise BusyError("A video is being processed. Wait for it or cancel it first.")
             if self._live:
-                # Take over: one camera at a time; a new start replaces the old session.
+                # Take over: one camera per workspace; a new start replaces the old session.
                 logger.info("Replacing live session %s", self._live.session_id)
-            latest = self.pipeline.db.frames.get_latest()
+            elif self._live_slots is not None:
+                if not self._live_slots.acquire(blocking=False):
+                    raise BusyError(
+                        "Too many people are using the live camera right now. Try again in a minute."
+                    )
+                self._live_has_slot = True
+            latest = self.db.frames.get_latest()
             base_ts = (latest["timestamp_s"] + 1.0) if latest else 0.0
             self._live = LiveSession(
                 session_id=uuid.uuid4().hex[:12], started_at=time.time(), base_ts=base_ts,
@@ -271,6 +380,7 @@ class Runtime:
             if not s or (session_id and s.session_id != session_id):
                 return None
             self._live = None
+            self._release_live_slot()
         with self._work_lock:
             self.pipeline.finalize(s.frames)
         return {
@@ -284,7 +394,10 @@ class Runtime:
             s = self._live
             if not s or s.session_id != session_id:
                 raise LookupError("Live session not found or already stopped.")
-            s.last_seen_at = time.time()
+            now = time.time()
+            if now - s.last_frame_at < self.config.live_min_interval_s:
+                raise RateLimited("Frames are arriving too fast.")
+            s.last_seen_at = s.last_frame_at = now
 
         try:
             image = Image.open(io.BytesIO(jpeg)).convert("RGB")
@@ -340,8 +453,7 @@ class Runtime:
 
     def _object_ids_for_frame(self, frame_id: int, detections: list) -> Dict[int, Optional[str]]:
         """Best-effort: detection index -> tracked world object id (same class, best IoU)."""
-        db = self.pipeline.db
-        with db.get_manager()._sync_connection() as conn:
+        with self.db.get_manager()._sync_connection() as conn:
             rows = conn.execute(
                 "SELECT object_id, class, bbox_x1, bbox_y1, bbox_x2, bbox_y2 FROM objects "
                 "WHERE last_seen = ? AND status = 'present'", (frame_id,),

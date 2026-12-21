@@ -9,6 +9,7 @@ and cross-quadrant movements.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import List, Optional, Tuple, Union
 
 import cv2
@@ -52,6 +53,7 @@ class AppearanceEmbedder:
     def __init__(self, embedding_dim: int = 64) -> None:
         self.embedding_dim = embedding_dim
         self._deep_model = None
+        self._lock = threading.Lock()
         self._try_init_deep_backbone()
 
     def _try_init_deep_backbone(self) -> None:
@@ -132,7 +134,7 @@ class AppearanceEmbedder:
                 import torch
                 pil_patch = Image.fromarray(patch)
                 tensor = self._transform(pil_patch).unsqueeze(0)
-                with torch.no_grad():
+                with self._lock, torch.no_grad():   # shared across workspaces
                     features = self._deep_model(tensor).squeeze().cpu().numpy()
                 norm = np.linalg.norm(features)
                 if norm > 1e-6:

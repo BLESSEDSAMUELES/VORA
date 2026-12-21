@@ -251,6 +251,19 @@ ollama pull gemma2:2b     # fallback for questions the patterns don't cover
 > Free services sleep after 15 minutes without visitors and have no disk, so the world model and uploads reset
 > when the service restarts. To keep data, switch to a paid plan and add the disk shown in `render.yaml`.
 
+### Public demo mode
+With `VWM_MULTI_SESSION=true` (set in `render.yaml`), many people can use one server without getting in each other's way:
+
+- **A private world model per visitor.** Each browser gets its own database and frames, tied to a random session cookie.
+  Clearing or uploading only affects your own workspace.
+- **Starts with a sample.** New visitors see an already-analysed office clip ([`samples/`](samples)), built into the image
+  with `python -m api.sample`, so there's something to explore straight away.
+- **Limits that keep a small server usable:** video length, uploads per hour, how many videos and cameras run at once,
+  and how fast one camera may send frames. Idle workspaces are deleted after an hour, and the oldest idle one makes
+  room when the server is full.
+
+Locally this is off: there's a single world model in `data/`, as before.
+
 ### Docker
 ```bash
 docker build -t vora .
@@ -318,6 +331,11 @@ Set these as environment variables or in `.env` (see [`.env.example`](.env.examp
 | `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Below this an object is absent |
 | `VWM_VISION_MODEL` / `VWM_LLM_MODEL` | `moondream` / `gemma2:2b` | Ollama models, when enabled |
 | `VWM_YOLO_ONNX` | `yolov8n.onnx` | ONNX model to use; falls back to PyTorch if missing |
+| `VWM_MULTI_SESSION` | `false` | Public demo mode: a private world model per browser |
+| `VWM_MAX_SESSIONS` / `VWM_SESSION_IDLE_MINUTES` | `40` / `60` | Workspaces kept at once, and how long an idle one lives |
+| `VWM_MAX_VIDEO_SECONDS` | `0` | Longest video accepted (0 = no limit) |
+| `VWM_UPLOADS_PER_HOUR` / `VWM_NEW_SESSIONS_PER_HOUR` | `0` / `0` | Per-IP limits (0 = no limit) |
+| `VWM_MAX_CONCURRENT_JOBS` / `VWM_MAX_LIVE_SESSIONS` | `0` / `0` | Videos and cameras running at once, across all visitors (0 = no limit) |
 
 ---
 
@@ -329,7 +347,9 @@ VORA/
 ├── config.py               # Settings (VWM_* environment variables)
 ├── api/
 │   ├── endpoints.py        # REST, SSE and the web app
-│   └── runtime.py          # Shared models, video jobs and live sessions
+│   ├── runtime.py          # One world model: video jobs and live sessions
+│   ├── workspaces.py       # Per-visitor workspaces and limits (demo mode)
+│   └── sample.py           # Builds the pre-analysed sample
 ├── vision/
 │   ├── cv_detector.py      # YOLOv8: ONNX on OpenCV, or Ultralytics
 │   ├── scene_understanding.py, spatial_3d.py   # Spatial relations
@@ -346,6 +366,7 @@ VORA/
 ├── visualization/          # Object graph and confidence chart exports
 ├── frontend/               # React 19 + Vite + Tailwind web app
 ├── dashboard/              # Streamlit analytics studio
+├── samples/                # Sample clip new demo visitors start with
 ├── tests/
 ├── Dockerfile, docker-entrypoint.sh, render.yaml
 └── requirements.txt, requirements-server.txt

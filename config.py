@@ -16,6 +16,23 @@ class AppConfig(BaseSettings):
     # web UI is hosted on a different origin than the API.
     cors_origins: str = "*"
     max_upload_mb: int = 1024
+
+    # Public demo mode: every browser gets its own private world model (cookie
+    # "vora_ws"), stored under sessions_dir. Off locally: one shared world model.
+    multi_session: bool = False
+    sessions_dir: Path = Path("data/sessions")
+    max_sessions: int = 40                 # oldest idle workspace is removed beyond this
+    session_idle_minutes: int = 60         # idle workspaces are deleted after this
+    new_sessions_per_hour: int = 0         # per IP, 0 = unlimited
+    # Pre-analysed sample copied into each new workspace (built from sample_video).
+    sample_video: Path = Path("samples/office_scene.mp4")
+    sample_dir: Path = Path("data/sample")
+    # Limits (0 = unlimited)
+    max_video_seconds: float = 0           # longest video accepted for upload
+    uploads_per_hour: int = 0              # per IP
+    max_concurrent_jobs: int = 0           # video jobs running at once, all visitors
+    max_live_sessions: int = 0             # live cameras at once, all visitors
+    live_min_interval_s: float = 0.2       # fastest a single live camera may send frames
     ollama_host: str = "http://localhost:11434"
     ollama_base_url: str = "http://localhost:11434/api"
 

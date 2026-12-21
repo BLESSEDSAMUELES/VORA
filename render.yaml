@@ -7,14 +7,31 @@ services:
     dockerfilePath: ./Dockerfile
     # Free: 512 MB memory, and the server peaks around 340 MB (measured; YOLO runs
     # as ONNX on OpenCV, without PyTorch). It sleeps after 15 minutes without visitors
-    # and wakes on the next visit (about a minute). Free services have no disk, so the
-    # world model and uploads reset on each restart. For a disk, switch to a paid plan
-    # and add:
+    # and wakes on the next visit (about a minute). Free services have no disk, so
+    # everything resets on each restart. For a disk, switch to a paid plan and add:
     #   disk: { name: vora-data, mountPath: /var/data, sizeGB: 5 }
     plan: free
     healthCheckPath: /api/system/health
     envVars:
       - key: VWM_USE_VLM
         value: "false"
+      # Public demo: every browser gets its own private world model, starting from
+      # the pre-analysed sample. Limits keep one small server usable for everyone.
+      - key: VWM_MULTI_SESSION
+        value: "true"
+      - key: VWM_MAX_SESSIONS
+        value: "30"
+      - key: VWM_SESSION_IDLE_MINUTES
+        value: "60"
+      - key: VWM_NEW_SESSIONS_PER_HOUR
+        value: "30"
       - key: VWM_MAX_UPLOAD_MB
-        value: "200"
+        value: "100"
+      - key: VWM_MAX_VIDEO_SECONDS
+        value: "60"
+      - key: VWM_UPLOADS_PER_HOUR
+        value: "6"
+      - key: VWM_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: VWM_MAX_LIVE_SESSIONS
+        value: "2"

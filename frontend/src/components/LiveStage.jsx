@@ -110,12 +110,16 @@ export function LiveStage({ names, focusId, busyReason, onSessionChange, onFrame
             onSessionChange?.(null)
             break
           }
-          failures += 1
-          if (failures >= 5) {
-            onError?.(`Live analysis stopped: ${err.message}`)
-            runRef.current = false
-            setRunning(false)
-            break
+          // 429: sent a little too fast for the server's per-camera limit. Skip this
+          // frame (still waiting below) without counting it as a failure.
+          if (err.status !== 429) {
+            failures += 1
+            if (failures >= 5) {
+              onError?.(`Live analysis stopped: ${err.message}`)
+              runRef.current = false
+              setRunning(false)
+              break
+            }
           }
         }
       }
