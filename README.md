@@ -24,6 +24,14 @@ notices when things move or disappear, and answers questions about the scene in 
 
 </div>
 
+<p align="center">
+  <a href="https://vora-9i32.onrender.com">
+    <img src="docs/screenshot.jpg" alt="VORA analysing an office video: detection boxes on the frame, a timeline of changes, an answer to 'Where is the chair?' and the list of objects in view" width="900"/>
+  </a>
+  <br/>
+  <sub>An office clip after analysis: tracked objects with confidence, what changed frame by frame, and a question answered from the world model.</sub>
+</p>
+
 > [!NOTE]
 > The demo runs on Render's free plan. If nobody has visited for a while, the first page load takes about a minute while the server wakes up.
 
