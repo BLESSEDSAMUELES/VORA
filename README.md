@@ -65,37 +65,43 @@ how sure VORA is that it's really there, and everything that has happened to it.
 
 ```mermaid
 flowchart LR
-    subgraph IN["Input"]
-        V["Video upload"]
-        C["Live camera<br/>(browser)"]
+    subgraph SOURCES ["Input"]
+        V[Video upload]
+        C[Live camera in the browser]
     end
 
-    subgraph SEE["Perception"]
-        FR["Frame sampler<br/>2 fps, 640×480"]
-        Y["YOLOv8n detector<br/>80 COCO classes"]
-        S["Scene understanding<br/>spatial relations"]
-        VLM["Ollama VLM<br/>(optional)"]
+    subgraph PERCEPTION ["Perception"]
+        FR[Frame sampler<br/>2 fps at 640x480]
+        Y[YOLOv8n detector<br/>80 COCO classes]
+        S[Scene understanding<br/>spatial relations]
+        VLM[Ollama VLM<br/>optional]
     end
 
-    subgraph THINK["World model"]
-        R["Reconciler<br/>identity matching<br/>+ Kalman tracking"]
-        B["Belief manager<br/>confidence & decay"]
-        U["Updater<br/>one transaction per frame"]
-        DB[("SQLite · WAL<br/>10 tables")]
+    subgraph WORLD ["World model"]
+        R[Reconciler<br/>identity matching<br/>and Kalman tracking]
+        B[Belief manager<br/>confidence and decay]
+        U[Updater<br/>one transaction per frame]
+        DB[(SQLite WAL<br/>10 tables)]
     end
 
-    subgraph OUT["Use it"]
-        W["Web app"]
-        Q["Question engine"]
-        A["REST API + SSE"]
+    subgraph USE ["Use it"]
+        W[Web app]
+        Q[Question engine]
+        A[REST API and SSE]
     end
 
-    V --> FR --> Y
+    V --> FR
+    FR --> Y
     C --> Y
     Y --> S
     VLM -.-> S
-    S --> R --> B --> U --> DB
-    DB --> W & Q & A
+    S --> R
+    R --> B
+    B --> U
+    U --> DB
+    DB --> W
+    DB --> Q
+    DB --> A
 ```
 
 ### 1 · Perception
@@ -109,13 +115,13 @@ For every detection, the reconciler decides: *have I seen this object before?*
 
 ```mermaid
 flowchart LR
-    D["Detection"] --> T1{"Same class,<br/>same place?"}
-    T1 -- yes --> M["Known object"]
-    T1 -- no --> T2{"Box overlap<br/>IoU ≥ 0.40?"}
+    D[Detection] --> T1{Same class<br/>same place?}
+    T1 -- yes --> M[Known object]
+    T1 -- no --> T2{Box overlap<br/>IoU >= 0.40?}
     T2 -- yes --> M
-    T2 -- no --> T3{"Label similarity ≥ 0.75<br/>+ predicted motion<br/>+ appearance match?"}
+    T2 -- no --> T3{Label similarity >= 0.75<br/>plus predicted motion<br/>and appearance?}
     T3 -- yes --> M
-    T3 -- no --> N["New object"]
+    T3 -- no --> N[New object]
 ```
 
 The result is a typed delta: new, confirmed, moved and disappeared objects, plus relationship changes.
