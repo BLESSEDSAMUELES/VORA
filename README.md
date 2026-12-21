@@ -117,7 +117,8 @@ flowchart LR
 ### 1 · Perception
 Frames are sampled at 2 fps (every frame for clips under 5 seconds) and passed to **YOLOv8n**.
 The detector letterboxes, decodes and filters exactly like Ultralytics: on test frames the ONNX path gives
-the same confidences as PyTorch. The scene engine then works out the spatial relations between every pair of objects.
+the same confidences as PyTorch. Each object also gets an appearance fingerprint from **MobileNetV3**, so two chairs
+stay two chairs even when they move. The scene engine then works out the spatial relations between every pair of objects.
 An Ollama vision-language model can add room and scene descriptions, but VORA runs fine without it.
 
 ### 2 · Identity matching
@@ -270,7 +271,8 @@ Locally this is off: there's a single world model in `data/`, as before.
 docker build -t vora .
 docker run -p 8000:8000 -v vora-data:/var/data vora
 ```
-The image is built in three stages: the web app, a throwaway stage that converts YOLOv8n to ONNX with PyTorch,
+The image is built in three stages: the web app, a throwaway stage that converts YOLOv8n and MobileNetV3 to ONNX
+with PyTorch ([`tools/export_models.py`](tools/export_models.py)),
 and a slim server with no PyTorch at all. Data lives in `/var/data`; the server runs as a non-root user and
 listens on `$PORT` when the host sets it.
 
@@ -283,7 +285,12 @@ Measured on CPU over the full flow (upload, live frames, exports, reset):
 | Live frame round trip | ~250 ms | **~65 ms** |
 | Startup | ~6 s | **~2 s** |
 
-Locally VORA still uses PyTorch: when no `yolov8n.onnx` is present, the detector falls back to Ultralytics.
+Locally VORA still uses PyTorch: when no `.onnx` files are present, both models fall back to it.
+
+Both ONNX models give the same output as PyTorch (cosine similarity 1.000 on every test crop). On the sample clip,
+MobileNetV3 fingerprints of the same object across frames average 0.97, and of different objects of the same class
+at most 0.63, comfortably either side of the 0.70 matching threshold. A plain colour histogram, the fallback when
+no model is available, scores different chairs up to 0.82 and could merge them.
 Free hosts give only a fraction of a CPU, so expect the live demo to be slower than these numbers.
 
 ---
@@ -332,6 +339,7 @@ Set these as environment variables or in `.env` (see [`.env.example`](.env.examp
 | `VWM_MIN_CONFIDENCE_FOR_ABSENT` | `0.60` | Below this an object is absent |
 | `VWM_VISION_MODEL` / `VWM_LLM_MODEL` | `moondream` / `gemma2:2b` | Ollama models, when enabled |
 | `VWM_YOLO_ONNX` | `yolov8n.onnx` | ONNX model to use; falls back to PyTorch if missing |
+| `VWM_EMBEDDER_ONNX` | `mobilenet_v3_small.onnx` | Appearance model; falls back to PyTorch, then a colour histogram |
 | `VWM_MULTI_SESSION` | `false` | Public demo mode: a private world model per browser |
 | `VWM_MAX_SESSIONS` / `VWM_SESSION_IDLE_MINUTES` | `40` / `60` | Workspaces kept at once, and how long an idle one lives |
 | `VWM_MAX_VIDEO_SECONDS` | `0` | Longest video accepted (0 = no limit) |
@@ -354,7 +362,7 @@ VORA/
 ├── vision/
 │   ├── cv_detector.py      # YOLOv8: ONNX on OpenCV, or Ultralytics
 │   ├── scene_understanding.py, spatial_3d.py   # Spatial relations
-│   ├── embeddings.py       # Appearance fingerprints for re-identification
+│   ├── embeddings.py       # Appearance fingerprints (MobileNetV3: ONNX or PyTorch)
 │   └── detector.py, parser.py                  # Optional Ollama VLM
 ├── world_model/
 │   ├── reconciler.py       # Identity matching and change detection
@@ -368,6 +376,7 @@ VORA/
 ├── frontend/               # React 19 + Vite + Tailwind web app
 ├── dashboard/              # Streamlit analytics studio
 ├── samples/                # Sample clip new demo visitors start with
+├── tools/export_models.py  # Converts the models to ONNX (used by the Docker build)
 ├── tests/
 ├── Dockerfile, docker-entrypoint.sh, render.yaml
 └── requirements.txt, requirements-server.txt

@@ -9,7 +9,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # ---- 2. Model export -------------------------------------------------------------
-# PyTorch is needed only to convert YOLOv8n to ONNX; it never reaches the final image.
+# PyTorch is needed only to convert the models to ONNX; it never reaches the final image.
 FROM python:3.12-slim AS model
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 YOLO_CONFIG_DIR=/tmp/ultralytics
 RUN apt-get update \
@@ -18,9 +18,9 @@ RUN apt-get update \
 RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision \
  && pip install ultralytics onnx
 WORKDIR /model
-# dynamic=True: the server feeds rectangular inputs (e.g. 640x480), like Ultralytics does
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=640, opset=12, dynamic=True, simplify=False)" \
- && test -f yolov8n.onnx
+COPY tools/export_models.py .
+RUN python export_models.py /model \
+ && test -f yolov8n.onnx && test -f mobilenet_v3_small.onnx
 
 # ---- 3. Server -----------------------------------------------------------------
 # YOLO runs on OpenCV's DNN module: no PyTorch, so the server fits in 512 MB.
@@ -31,7 +31,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
-    VWM_YOLO_ONNX=/app/yolov8n.onnx
+    VWM_YOLO_ONNX=/app/yolov8n.onnx \
+    VWM_EMBEDDER_ONNX=/app/mobilenet_v3_small.onnx
 
 # OpenCV runtime libraries
 RUN apt-get update \
@@ -45,11 +46,13 @@ RUN pip install -r requirements-server.txt
 
 COPY . .
 COPY --from=web /web/dist ./frontend/dist
-COPY --from=model /model/yolov8n.onnx ./yolov8n.onnx
+COPY --from=model /model/yolov8n.onnx /model/mobilenet_v3_small.onnx ./
 
 # Fail the build if the detector can't load the ONNX model.
 RUN python -c "from vision.cv_detector import CVDetector; d = CVDetector(); \
-assert d.backend == 'onnx', 'YOLO ONNX model failed to load'"
+assert d.backend == 'onnx', 'YOLO ONNX model failed to load'; \
+from vision.embeddings import AppearanceEmbedder; \
+assert AppearanceEmbedder().backend == 'onnx', 'Embedder ONNX model failed to load'"
 
 # Pre-analyse the sample clip; in demo mode every new visitor starts from a copy.
 RUN python -m api.sample samples/office_scene.mp4 /app/sample \

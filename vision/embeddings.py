@@ -9,7 +9,9 @@ and cross-quadrant movements.
 from __future__ import annotations
 
 import logging
+import os
 import threading
+from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 import cv2
@@ -50,11 +52,29 @@ class AppearanceEmbedder:
     optionally upgrading to deep torchvision backbones when available.
     """
 
-    def __init__(self, embedding_dim: int = 64) -> None:
+    # ImageNet normalisation used by MobileNetV3 (same as the torchvision transform)
+    _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    def __init__(self, embedding_dim: int = 64, onnx_path: Optional[str] = None) -> None:
         self.embedding_dim = embedding_dim
         self._deep_model = None
+        self._onnx_net = None
         self._lock = threading.Lock()
-        self._try_init_deep_backbone()
+        self.backend = "histogram"
+
+        # Prefer an exported ONNX MobileNet: same features as PyTorch, no PyTorch needed.
+        onnx = Path(onnx_path or os.environ.get("VWM_EMBEDDER_ONNX", "mobilenet_v3_small.onnx"))
+        if onnx.is_file():
+            try:
+                self._onnx_net = cv2.dnn.readNetFromONNX(str(onnx))
+                self.backend = "onnx"
+                logger.info("AppearanceEmbedder: MobileNetV3 ONNX backbone loaded (%s).", onnx)
+            except Exception as e:
+                logger.warning("AppearanceEmbedder: could not load %s: %s", onnx, e)
+                self._onnx_net = None
+        if self._onnx_net is None:
+            self._try_init_deep_backbone()
 
     def _try_init_deep_backbone(self) -> None:
         """Attempt to load a lightweight deep feature extractor if available."""
@@ -69,6 +89,7 @@ class AppearanceEmbedder:
             model.classifier = torch.nn.Identity()  # Return 576-dim feature pooling
             model.eval()
             self._deep_model = model
+            self.backend = "torch"
             self._transform = transforms.Compose([
                 transforms.Resize((128, 128)),
                 transforms.ToTensor(),
@@ -127,6 +148,22 @@ class AppearanceEmbedder:
         if patch is None or patch.size == 0:
             # Fallback zero vector
             return [0.0] * self.embedding_dim
+
+        # ONNX MobileNet (deployed server): Resize(128) + ImageNet normalisation, like torchvision
+        if self._onnx_net is not None:
+            try:
+                pil_patch = Image.fromarray(patch).convert("RGB").resize((128, 128), Image.Resampling.BILINEAR)
+                x = np.asarray(pil_patch, dtype=np.float32) / 255.0
+                x = np.ascontiguousarray(((x - self._MEAN) / self._STD).transpose(2, 0, 1)[None])
+                with self._lock:                      # shared across workspaces
+                    self._onnx_net.setInput(x)
+                    features = self._onnx_net.forward()[0]
+                norm = np.linalg.norm(features)
+                if norm > 1e-6:
+                    features = features / norm
+                return [round(float(v), 5) for v in features.tolist()]
+            except Exception as e:
+                logger.debug("ONNX feature extraction failed: %s, using histogram fallback.", e)
 
         # If deep model is active, run forward pass
         if self._deep_model is not None:
