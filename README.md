@@ -9,6 +9,8 @@
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.31%2B-FF4B4B.svg)](https://streamlit.io/)
 [![SQLite WAL](https://img.shields.io/badge/Storage-SQLite%20WAL-003B57.svg)](https://sqlite.org/)
 
+**Live demo:** https://vora-9i32.onrender.com (free plan: the first visit after a quiet spell takes about a minute to wake it)
+
 ---
 
 ## 🌟 Executive Overview
@@ -363,6 +365,8 @@ Data (database, frames, uploaded videos) lives in `/var/data`; mount a volume th
 `render.yaml` is a Render Blueprint for a free Docker web service with HTTPS (so the live camera works).
 1. In the [Render dashboard](https://dashboard.render.com/blueprints) choose **New Blueprint Instance**.
 2. Connect GitHub and pick this repository, then apply. The first build takes about 10 minutes.
+
+The live demo at https://vora-9i32.onrender.com is deployed this way.
 
 On the free plan the service sleeps after 15 minutes without visitors and takes about a minute to wake.
 It has no disk, so the world model and uploaded videos reset whenever it restarts. To keep data, switch
