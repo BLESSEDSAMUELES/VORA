@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -210,6 +211,16 @@ CREATE INDEX IF NOT EXISTS idx_actions_verb       ON actions(verb);
 # Database Connection Manager
 # ---------------------------------------------------------------------------
 
+class _Connection(sqlite3.Connection):
+    """A connection whose commit() can be deferred while it's shared by a transaction()."""
+
+    defer_commit = False
+
+    def commit(self) -> None:
+        if not self.defer_commit:
+            super().commit()
+
+
 class DatabaseManager:
     """
     Manages sync and async SQLite connections.
@@ -222,6 +233,7 @@ class DatabaseManager:
         self._config = config or get_config()
         self._db_path = self._config.db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()     # .conn: this thread's open transaction()
 
     # ------------------------------------------------------------------
     # Schema bootstrap
@@ -256,11 +268,60 @@ class DatabaseManager:
     # ------------------------------------------------------------------
 
     @contextmanager
+    def transaction(self) -> Generator[None, None, None]:
+        """
+        Run everything this thread does to the database on one connection, in one
+        transaction: committed at the end, or rolled back as a whole on an error.
+
+        Repositories need no changes: inside this block `_sync_connection()` hands
+        them the shared connection and their own commits are deferred. Opening,
+        committing and closing per call costs far more than the queries themselves.
+        """
+        if getattr(self._local, "conn", None) is not None:    # already in one
+            yield
+            return
+        with self._open() as conn:
+            # IMMEDIATE takes the write lock up front, so a write can't fail later
+            # because another connection committed after our first read.
+            conn.execute("BEGIN IMMEDIATE")
+            conn.defer_commit = True
+            self._local.conn = conn
+            try:
+                yield
+            except BaseException:
+                conn.rollback()
+                raise
+            else:
+                conn.defer_commit = False
+                conn.commit()
+            finally:
+                self._local.conn = None
+
+    @contextmanager
     def _sync_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        shared = getattr(self._local, "conn", None)
+        if shared is None:
+            with self._open() as conn:
+                yield conn
+            return
+        # Inside transaction(): a failed call undoes only its own writes, as it
+        # would on a connection of its own.
+        shared.execute("SAVEPOINT repo_call")
+        try:
+            yield shared
+        except BaseException:
+            shared.execute("ROLLBACK TO repo_call")
+            raise
+        finally:
+            shared.execute("RELEASE repo_call")
+
+    @contextmanager
+    def _open(self) -> Generator["_Connection", None, None]:
         conn = sqlite3.connect(
             str(self._db_path),
             timeout=self._config.db_timeout_s,
             detect_types=sqlite3.PARSE_DECLTYPES,
+            factory=_Connection,
         )
         conn.row_factory = sqlite3.Row
         if self._config.db_wal_mode:
@@ -996,6 +1057,10 @@ class WorldModelDB:
                 conn.execute(f'DELETE FROM "{t}"')
             conn.commit()
             conn.execute("PRAGMA foreign_keys = ON")
+
+    def transaction(self):
+        """One connection and one all-or-nothing commit for everything inside the block."""
+        return self._manager.transaction()
 
     def get_manager(self) -> DatabaseManager:
         return self._manager

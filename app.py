@@ -188,16 +188,21 @@ class WorldModelPipeline:
         # 3. Enrich with spatial reasoning
         enriched = self.understander.enrich(scene)
 
-        # 4. Reconcile against world model
-        delta = self.reconciler.reconcile(enriched)
+        # One connection and one commit for the whole frame: fast, and a frame is
+        # either fully in the world model or not at all.
+        with self.db.transaction():
+            # 4. Reconcile against world model
+            delta = self.reconciler.reconcile(enriched)
 
-        # 5. Belief scoring
-        present_ids = [r["object_id"] for r in self.db.objects.list_present()]
-        belief_updates = self.belief_mgr.process_delta(delta, present_ids)
+            # 5. Belief scoring
+            present_ids = [r["object_id"] for r in self.db.objects.list_present()]
+            belief_updates = self.belief_mgr.process_delta(delta, present_ids)
 
-        # 6. Atomic DB write
-        elapsed_ms = (time.monotonic() - start_time) * 1000
-        self.updater.apply(enriched, delta, belief_updates, elapsed_ms)
+            # 6. Write to the world model
+            elapsed_ms = (time.monotonic() - start_time) * 1000
+            self.updater.apply(enriched, delta, belief_updates, elapsed_ms)
+
+        elapsed_ms = (time.monotonic() - start_time) * 1000   # now including the write
 
         return {
             "frame_id":    frame_id,
@@ -303,6 +308,10 @@ class WorldModelPipeline:
         """
         if frames_processed <= 0:
             return
+        with self.db.transaction():
+            self._finalize(frames_processed)
+
+    def _finalize(self, frames_processed: int) -> None:
         if frames_processed <= 6:
             min_frames_seen = 1
         elif frames_processed <= 15:
