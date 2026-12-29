@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { FileVideo, Upload, X } from 'lucide-react'
 import { api, uploadVideo } from '../api'
-
-const ACCEPT = '.mp4,.mov,.avi,.mkv,.webm,.m4v,video/*'
+import { ACCEPT, describeLimits, findProblem, readDuration } from '../videoFile'
 
 const mb = (bytes) => `${(bytes / 1024 / 1024).toFixed(bytes > 100 * 1024 * 1024 ? 0 : 1)} MB`
 
-export function UploadDialog({ open, onClose, onStarted, initialFile }) {
+export function UploadDialog({ open, onClose, onStarted, initialFile, limits }) {
   const dialogRef = useRef(null)
   const inputRef = useRef(null)
   const [file, setFile] = useState(null)
@@ -15,6 +14,7 @@ export function UploadDialog({ open, onClose, onStarted, initialFile }) {
   const [error, setError] = useState('')
   const [drag, setDrag] = useState(false)
   const [serverVideos, setServerVideos] = useState([])
+  const [length, setLength] = useState({ file: null, seconds: null })
 
   useEffect(() => {
     const d = dialogRef.current
@@ -26,10 +26,21 @@ export function UploadDialog({ open, onClose, onStarted, initialFile }) {
     } else if (!open && d.open) d.close()
   }, [open, initialFile])
 
+  useEffect(() => {
+    if (!file) return
+    let current = true
+    readDuration(file).then((seconds) => { if (current) setLength({ file, seconds }) })
+    return () => { current = false }
+  }, [file])
+
   const uploading = progress !== null
+  const checked = length.file === file
+  const duration = checked ? length.seconds : null
+  const problem = findProblem(file, duration, limits)
+  const limitText = describeLimits(limits)
 
   const submit = async () => {
-    if (!file) return
+    if (!file || problem) return
     setError(''); setProgress(0)
     try {
       await uploadVideo(file, { reset: fresh, onProgress: setProgress })
@@ -96,13 +107,14 @@ export function UploadDialog({ open, onClose, onStarted, initialFile }) {
             <>
               <FileVideo size={26} className="mb-2 text-teal" />
               <span className="font-medium break-all">{file.name}</span>
-              <span className="text-sm text-slate num">{mb(file.size)}. Click to choose a different file.</span>
+              <span className="text-sm text-slate num">{mb(file.size)}{duration ? `, ${Math.ceil(duration)} seconds` : ''}. Click to choose a different file.</span>
             </>
           ) : (
             <>
               <Upload size={26} className="mb-2 text-slate" />
               <span className="font-medium">Drop a video here, or click to choose one</span>
               <span className="text-sm text-slate">MP4, MOV, AVI, MKV or WebM</span>
+              {limitText && <span className="text-sm text-slate num">{limitText}</span>}
             </>
           )}
         </label>
@@ -124,11 +136,11 @@ export function UploadDialog({ open, onClose, onStarted, initialFile }) {
           </div>
         )}
 
-        {error && <p role="alert" className="mt-4 rounded-lg bg-gone/10 px-3 py-2 text-sm text-gone">{error}</p>}
+        {(problem || error) && <p role="alert" className="mt-4 rounded-lg bg-gone/10 px-3 py-2 text-sm text-gone">{problem || error}</p>}
 
         <div className="mt-6 flex justify-end gap-2">
           <button className="btn btn-quiet" onClick={onClose} disabled={uploading}>Cancel</button>
-          <button className="btn btn-primary" onClick={submit} disabled={!file || uploading}>
+          <button className="btn btn-primary" onClick={submit} disabled={!file || !checked || !!problem || uploading}>
             {uploading ? 'Uploading…' : 'Upload and analyse'}
           </button>
         </div>

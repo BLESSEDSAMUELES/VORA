@@ -269,6 +269,7 @@ export default function App() {
 
       <UploadDialog
         open={uploadOpen}
+        limits={status?.limits}
         initialFile={droppedFile}
         onClose={() => { setUploadOpen(false); setDroppedFile(null) }}
         onStarted={() => { setSource('video'); setDismissedJob(null); refresh() }}
