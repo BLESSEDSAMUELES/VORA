@@ -19,6 +19,7 @@ ADDED (non-breaking):
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -206,11 +207,24 @@ def _ws(request: Request) -> Runtime:
 
 
 def _client_ip(request: Request) -> str:
-    """Client address, taking the first hop of X-Forwarded-For behind a proxy (Render)."""
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else ""
+    """
+    The visitor's address, for the hourly limits.
+
+    Only the header named by VWM_CLIENT_IP_HEADER is believed. X-Forwarded-For is
+    not: visitors can send their own, and proxies keep it at the front of the list.
+    """
+    header = request.app.state.config.client_ip_header
+    value = (header and request.headers.get(header)) or (request.client.host if request.client else "")
+    try:
+        ip = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return value
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        # One home or phone gets a whole /64, so count that as a single visitor.
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
 
 
 # -----------

@@ -363,6 +363,7 @@ Set these as environment variables or in `.env` (see [`.env.example`](.env.examp
 | `VWM_MAX_SESSIONS` / `VWM_SESSION_IDLE_MINUTES` | `40` / `60` | Workspaces kept at once, and how long an idle one lives |
 | `VWM_MAX_VIDEO_SECONDS` | `0` | Longest video accepted (0 = no limit) |
 | `VWM_UPLOADS_PER_HOUR` / `VWM_NEW_SESSIONS_PER_HOUR` | `0` / `0` | Per-IP limits (0 = no limit) |
+| `VWM_CLIENT_IP_HEADER` | empty (`cf-connecting-ip` on Render) | Proxy header holding the visitor's address for those limits. Only name one visitors can't forge; when empty, the connection's own address is used |
 | `VWM_MAX_CONCURRENT_JOBS` / `VWM_MAX_LIVE_SESSIONS` | `0` / `0` | Videos and cameras running at once, across all visitors (0 = no limit) |
 
 ---

@@ -29,6 +29,10 @@ class AppConfig(BaseSettings):
     sample_dir: Path = Path("data/sample")
     # Limits (0 = unlimited)
     max_video_seconds: float = 0           # longest video accepted for upload
+    # Header holding the visitor's real address, set by a proxy that visitors can't bypass
+    # or forge. Render (which sets RENDER) is behind Cloudflare; elsewhere the connection's
+    # own address is used.
+    client_ip_header: str = "cf-connecting-ip" if os.environ.get("RENDER") else ""
     uploads_per_hour: int = 0              # per IP
     max_concurrent_jobs: int = 0           # video jobs running at once, all visitors
     max_live_sessions: int = 0             # live cameras at once, all visitors

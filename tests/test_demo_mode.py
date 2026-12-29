@@ -70,7 +70,7 @@ def demo(tmp_path, monkeypatch):
             "videos_dir": tmp_path / "shared" / "videos",
             "max_sessions": 10, "session_idle_minutes": 60, "new_sessions_per_hour": 0,
             "uploads_per_hour": 0, "max_concurrent_jobs": 0, "max_live_sessions": 0,
-            "max_video_seconds": 0, "live_min_interval_s": 0, **settings,
+            "max_video_seconds": 0, "client_ip_header": "cf-connecting-ip", "live_min_interval_s": 0, **settings,
         })
         # The pre-analysed sample every new visitor starts from.
         sample = WorldModelDB(cfg.model_copy(update={"db_path": cfg.sample_dir / "world.db", "db_wal_mode": False}))
@@ -87,7 +87,7 @@ def demo(tmp_path, monkeypatch):
         return make
 
     def visitor(ip="1.1.1.1"):
-        client = TestClient(make.app, headers={"x-forwarded-for": ip})
+        client = TestClient(make.app, headers={"cf-connecting-ip": ip})
         client.get("/api/system/status")
         return client
 
@@ -245,6 +245,28 @@ def test_hourly_upload_limit_is_per_network_and_ignores_rejected_uploads(demo, t
     assert upload(a, short).status_code == 200
 
 
+def test_a_made_up_forwarded_address_does_not_dodge_the_limits(demo, tmp_path):
+    demo(uploads_per_hour=1, new_sessions_per_hour=1)
+    a = demo.visitor("1.1.1.1")
+    assert upload(a, video(tmp_path)).status_code == 200
+    wait_idle(workspace(demo, a))
+    a.headers["x-forwarded-for"] = "203.0.113.7"
+    assert upload(a, video(tmp_path)).status_code == 429
+    fresh = TestClient(demo.app, headers=dict(a.headers))
+    assert fresh.get("/api/system/status").status_code == 429
+
+
+@pytest.mark.parametrize("header, sent, counted_as", [
+    ("cf-connecting-ip", {"cf-connecting-ip": "1.1.1.1", "x-forwarded-for": "9.9.9.9"}, "1.1.1.1"),
+    ("cf-connecting-ip", {"cf-connecting-ip": "2001:db8:1:2:aaaa::1"}, "2001:db8:1:2::/64"),
+    ("", {"cf-connecting-ip": "9.9.9.9", "x-forwarded-for": "9.9.9.9"}, "testclient"),
+])
+def test_which_address_is_counted(demo, header, sent, counted_as):
+    demo(client_ip_header=header, new_sessions_per_hour=5)
+    TestClient(demo.app).get("/api/system/status", headers=sent)
+    assert list(demo.manager._new_per_ip._hits) == [counted_as]
+
+
 def test_only_so_many_videos_run_at_once(demo, tmp_path):
     demo(max_concurrent_jobs=1)
     a, b = demo.visitor(), demo.visitor()
@@ -284,10 +306,10 @@ def test_camera_frames_sent_too_fast_are_refused(demo):
 def test_new_session_limit_is_per_network(demo):
     demo(new_sessions_per_hour=1)
     a = demo.visitor("1.1.1.1")
-    blocked = TestClient(demo.app).get("/api/system/status", headers={"x-forwarded-for": "1.1.1.1"})
+    blocked = TestClient(demo.app).get("/api/system/status", headers={"cf-connecting-ip": "1.1.1.1"})
     assert blocked.status_code == 429
     assert a.get("/api/system/status").status_code == 200           # existing visitors carry on
-    ok = TestClient(demo.app).get("/api/system/status", headers={"x-forwarded-for": "2.2.2.2"})
+    ok = TestClient(demo.app).get("/api/system/status", headers={"cf-connecting-ip": "2.2.2.2"})
     assert ok.status_code == 200
 
 
